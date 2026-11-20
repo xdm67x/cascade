@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="cascade" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6366F1"/>
+      <stop offset="1" stop-color="#8B5CF6"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="229" fill="url(#cascade)"/>
+  <path d="M174.1 384.0C286.7 291.8 399.4 291.8 512.0 384.0C624.6 476.2 737.3 476.2 849.9 384.0" stroke="#fff" stroke-opacity="1.00" stroke-width="79.9" fill="none" stroke-linecap="round"/>
+  <path d="M174.1 640.0C286.7 547.8 399.4 547.8 512.0 640.0C624.6 732.2 737.3 732.2 849.9 640.0" stroke="#fff" stroke-opacity="0.59" stroke-width="79.9" fill="none" stroke-linecap="round"/>
+</svg>

@@ -11,6 +11,7 @@ Data lives in ``~/.cascade`` (config.json, cascade.db). Override with CASCADE_HO
 from __future__ import annotations
 
 import argparse
+import multiprocessing
 import os
 import sys
 from pathlib import Path
@@ -19,7 +20,7 @@ from nicegui import app, ui
 
 from config import APP_HOME, get_config
 from core.database import db
-from ui import dag_view, header, kanban_board, theme, ticket_drawer
+from ui import dag_view, desktop, header, kanban_board, theme, ticket_drawer
 from ui.dag_view import ZOOM_SCRIPT
 from ui.state import AppState
 
@@ -129,10 +130,14 @@ def main() -> None:
     print(f"Cascade · mode={mode} · config={APP_HOME / 'config.json'} · db={APP_HOME / 'cascade.db'}")
     if not native:
         print(f"Web interface: http://{_ARGS.host}:{_ARGS.port}")
+    else:
+        # The native window lives in its own process: hand it the Dock icon
+        # (the .app bundle already ships one, this covers `uv run main.py`).
+        app.native.start_args.update(desktop.window_start_args())
     ui.run(
         native=native,
         window_size=(1440, 900),
-        title="Cascade",
+        title=desktop.APP_NAME,
         dark=True,
         favicon=FAVICON,
         host=_ARGS.host,
@@ -144,4 +149,7 @@ def main() -> None:
 
 
 if __name__ in {"__main__", "__mp_main__"}:
+    # Required by the frozen macOS build: the native window is a spawned
+    # multiprocessing child, which re-executes this executable.
+    multiprocessing.freeze_support()
     main()

@@ -1,3 +1,5 @@
+<img src="assets/cascade.svg" width="72" align="right" alt="Cascade">
+
 # Cascade
 
 Local agentic development environment: a Kanban board (Linear/Zed style) where tickets are
@@ -41,6 +43,44 @@ Data lives in `~/.cascade/`:
 On first launch, a demo project (`~/.cascade/demo-project`, a git repository created
 automatically) and four linked tickets are created so you can try the flow immediately.
 Run with `--no-seed` to start without a project.
+
+---
+
+## Building the macOS app
+
+`Cascade.spec` packages the whole app as a **single-file arm64 application bundle** with the
+Cascade icon and name:
+
+```bash
+./scripts/build_macos.sh        # ~2 min, needs macOS on Apple silicon + uv
+open dist/Cascade.app
+```
+
+Outputs:
+
+- `dist/Cascade.app` — one self-contained executable at `dist/Cascade.app/Contents/MacOS/Cascade`
+- `dist/Cascade-<version>-macos-arm64.zip` — the archive attached to releases
+
+The bundle is ad-hoc signed, not notarized: on another Mac, right-click → **Open** the first
+time (or `xattr -dr com.apple.quarantine Cascade.app`) to clear Gatekeeper's quarantine.
+
+The icon is generated from code, so the app icon, the SVG logo and the web favicon cannot
+drift apart:
+
+```bash
+uv run --group build python scripts/make_icon.py   # assets/cascade.svg, favicon.svg, icon-256.png, Cascade.icns
+```
+
+### Releases
+
+`.github/workflows/release.yml` builds and publishes the bundle whenever a `v*` tag is pushed
+to `main`. The tag must match the `version` in `pyproject.toml`:
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+The release gets the zip plus a `SHA256SUMS.txt`.
 
 ---
 
@@ -123,12 +163,17 @@ agents/
   dev_agent.py          Coder / Architect / Reviewer
 ui/
   theme.py              Dark design system (tokens, CSS, components)
+  desktop.py            macOS Dock icon / app name for native runs
   state.py              Shared UI ↔ DB state (projects, polling, mutations)
   header.py             Project selector/creation, Kanban/DAG switch, flow, settings
   kanban_board.py       6 columns + HTML5 drag & drop
   dag_view.py           Mermaid rendering + execution waves
   ticket_drawer.py      Spec & links, live console, result/worktree
 tests/                  DAG, persistence, multi-project isolation, worktrees, i18n, dry-run
+Cascade.spec            PyInstaller spec: single-file macOS app bundle
+scripts/
+  make_icon.py          Generates the icon set (SVG, PNG, .icns) from one geometry
+  build_macos.sh        Build + ad-hoc sign + zip the bundle
 ```
 
 **NiceGUI lifecycle.** No background task touches a UI element: agents only write to the

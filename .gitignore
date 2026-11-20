@@ -7,3 +7,8 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+
+# PyInstaller / packaging
+build/
+dist/
+*.spec.bak

@@ -1,0 +1,74 @@
+name: Release
+
+# Builds the single-file macOS (Apple silicon) app bundle whenever a v* tag
+# lands on main, and attaches it to the GitHub release for that tag.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Cascade.app (arm64)
+    runs-on: macos-latest
+    steps:
+      # Actions are pinned to the latest release tags, by commit SHA.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Assert Apple silicon runner
+        run: |
+          test "$(uname -m)" = "arm64" || {
+            echo "::error::expected an arm64 macOS runner, got $(uname -m)"; exit 1;
+          }
+
+      - name: Check the tag is on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag ${GITHUB_REF_NAME} (${GITHUB_SHA}) is not on main"
+            exit 1
+          fi
+
+      - name: Check the tag matches pyproject version
+        run: |
+          version=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match project version ${version}"
+            exit 1
+          fi
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Tests
+        run: |
+          uv sync --frozen
+          uv run --frozen pytest
+
+      - name: Build bundle and archive
+        run: ./scripts/build_macos.sh
+
+      - name: Checksums
+        run: |
+          cd dist
+          shasum -a 256 ./*.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        with:
+          files: |
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true
