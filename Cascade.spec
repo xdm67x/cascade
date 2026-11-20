@@ -36,7 +36,16 @@ hiddenimports = [
     "uvicorn.protocols.websockets.auto",
     "uvicorn.lifespan.on",
 ]
-hiddenimports += collect_submodules("litellm")
+# litellm ships hundreds of provider/integration modules; Cascade only calls
+# litellm.acompletion. The proxy/gateway and MCP client are skipped outright,
+# and on_error="ignore" silences the rest: they are optional integrations whose
+# extras (backoff, mcp, opentelemetry-sdk) are not installed on purpose.
+OPTIONAL_LITELLM = ("litellm.proxy", "litellm.mcp_client")
+hiddenimports += collect_submodules(
+    "litellm",
+    filter=lambda name: not name.startswith(OPTIONAL_LITELLM),
+    on_error="ignore",
+)
 
 excludes = [
     "tkinter",
@@ -50,6 +59,8 @@ excludes = [
     "IPython",
     "pytest",
     "ruff",
+    "litellm.proxy",
+    "litellm.mcp_client",
 ]
 
 a = Analysis(
