@@ -1,7 +1,8 @@
 name: Release
 
 # Builds the single-file macOS (Apple silicon) app bundle whenever a v* tag
-# lands on main, and attaches it to the GitHub release for that tag.
+# lands on main, packages it as a DMG and attaches it to the release for that
+# tag. The tag must match the `version` in pyproject.toml.
 on:
   push:
     tags:
@@ -56,19 +57,19 @@ jobs:
           uv sync --frozen
           uv run --frozen pytest
 
-      - name: Build bundle and archive
+      - name: Build bundle and DMG
         run: ./scripts/build_macos.sh
 
       - name: Checksums
         run: |
           cd dist
-          shasum -a 256 ./*.zip > SHA256SUMS.txt
+          shasum -a 256 ./*.dmg > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           files: |
-            dist/*.zip
+            dist/*.dmg
             dist/SHA256SUMS.txt
           generate_release_notes: true
           fail_on_unmatched_files: true

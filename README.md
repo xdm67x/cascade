@@ -59,7 +59,8 @@ open dist/Cascade.app
 Outputs:
 
 - `dist/Cascade.app` — one self-contained executable at `dist/Cascade.app/Contents/MacOS/Cascade`
-- `dist/Cascade-<version>-macos-arm64.zip` — the archive attached to releases
+- `dist/Cascade-<version>-macos-arm64.dmg` — the installer attached to releases
+  (drag Cascade onto the Applications shortcut)
 
 The bundle is ad-hoc signed, not notarized: on another Mac, right-click → **Open** the first
 time (or `xattr -dr com.apple.quarantine Cascade.app`) to clear Gatekeeper's quarantine.
@@ -80,7 +81,7 @@ to `main`. The tag must match the `version` in `pyproject.toml`:
 git tag v0.1.0 && git push origin v0.1.0
 ```
 
-The release gets the zip plus a `SHA256SUMS.txt`.
+The release gets the DMG plus a `SHA256SUMS.txt`.
 
 ---
 
@@ -173,7 +174,7 @@ tests/                  DAG, persistence, multi-project isolation, worktrees, i1
 Cascade.spec            PyInstaller spec: single-file macOS app bundle
 scripts/
   make_icon.py          Generates the icon set (SVG, PNG, .icns) from one geometry
-  build_macos.sh        Build + ad-hoc sign + zip the bundle
+  build_macos.sh        Build + ad-hoc sign the bundle, then package a DMG
 ```
 
 **NiceGUI lifecycle.** No background task touches a UI element: agents only write to the

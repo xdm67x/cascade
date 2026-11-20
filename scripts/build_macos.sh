@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the single-file macOS app bundle: dist/Cascade.app + a zip for releases.
+# Build the single-file macOS app bundle and ship it as a DMG:
+#   dist/Cascade.app  +  dist/Cascade-<version>-macos-arm64.dmg
 #
 #   scripts/build_macos.sh
 #
@@ -42,11 +43,23 @@ echo "==> Ad-hoc signing"
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 
-ZIP="dist/Cascade-${VERSION}-macos-arm64.zip"
-echo "==> Packaging $ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"
+# DMG: the app plus the usual drag-to-Applications shortcut.
+echo "==> Building the DMG"
+STAGE="build/dmg"
+DMG="dist/Cascade-${VERSION}-macos-arm64.dmg"
+mkdir -p "$STAGE"
+cp -R "$APP" "$STAGE/"
+ln -s /Applications "$STAGE/Applications"
+hdiutil create \
+  -volname "Cascade" \
+  -srcfolder "$STAGE" \
+  -fs HFS+ \
+  -format UDZO \
+  -ov -quiet \
+  "$DMG"
+hdiutil verify -quiet "$DMG"
 
 echo
 echo "bundle : $(pwd)/$APP"
 echo "binary : $(pwd)/$APP/Contents/MacOS/Cascade  ($(du -h "$APP/Contents/MacOS/Cascade" | cut -f1), single file)"
-echo "archive: $(pwd)/$ZIP  ($(du -h "$ZIP" | cut -f1))"
+echo "dmg    : $(pwd)/$DMG  ($(du -h "$DMG" | cut -f1))"
