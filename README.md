@@ -1,143 +1,140 @@
 # Cascade
 
-Environnement de développement agentique local : un board Kanban (style Linear/Zed) où
-des tickets sont spécifiés, liés en DAG, puis exécutés en cascade par des agents autonomes.
-Cascade gère **plusieurs projets** (chacun un dépôt git) et **chaque ticket s'exécute dans son
-propre worktree git**, sur sa propre branche `cascade/<ticket>`, pour que les agents parallèles
-ne se marchent jamais dessus.
+Local agentic development environment: a Kanban board (Linear/Zed style) where tickets are
+specified, linked into a DAG, then executed in cascade by autonomous agents. Cascade manages
+**multiple projects** (each one a git repository) and **every ticket runs in its own git
+worktree**, on its own `cascade/<ticket>` branch, so parallel agents never step on each other.
 
-Interface desktop native **NiceGUI + pywebview**, persistance **SQLite (SQLAlchemy async)**,
-orchestration **asyncio**, LLM via **litellm** (OpenRouter, OpenAI, Anthropic, Ollama, tout
-endpoint compatible OpenAI).
+Native desktop UI built with **NiceGUI + pywebview**, **SQLite (SQLAlchemy async)**
+persistence, **asyncio** orchestration, LLMs through **litellm** (OpenRouter, OpenAI,
+Anthropic, Ollama, any OpenAI-compatible endpoint).
 
 ---
 
-## Démarrage
+## Getting started
 
-Prérequis : [`uv`](https://docs.astral.sh/uv/) (Python est géré automatiquement par uv).
+Prerequisite: [`uv`](https://docs.astral.sh/uv/) (Python itself is managed by uv).
 
 ```bash
-uv sync                 # installe l'environnement (.venv) et les dépendances
-uv run main.py          # ouvre la fenêtre desktop native 1440×900
+uv sync                 # install the environment (.venv) and dependencies
+uv run main.py          # open the native 1440×900 desktop window
 ```
 
-Modes utiles :
+Useful modes:
 
 ```bash
-uv run main.py --web --port 8080     # interface dans le navigateur
-uv run main.py --web --reload        # développement : rechargement à chaud
-uv run main.py --no-seed             # démarre avec un board vide
-uv run pytest                        # 22 tests (DAG, projets, worktrees, i18n, dry-run)
+uv run main.py --web --port 8080     # interface in the browser
+uv run main.py --web --reload        # development: hot reload
+uv run main.py --no-seed             # start with an empty board
+uv run pytest                        # 22 tests (DAG, projects, worktrees, i18n, dry-run)
 uv run ruff check .                  # lint
 ```
 
-Les données vivent dans `~/.cascade/` :
+Data lives in `~/.cascade/`:
 
-- `config.json` — langue, provider, modèle, clé API, projet actif, options (chmod 600)
-- `cascade.db` — projets, tickets, dépendances, logs d'exécution
-- `worktrees/<clé-projet>/<ticket>/` — un checkout git par ticket (hors du dépôt)
+- `config.json` — language, provider, model, API key, active project, options (chmod 600)
+- `cascade.db` — projects, tickets, dependencies, execution logs
+- `worktrees/<project-key>/<ticket>/` — one git checkout per ticket (outside the repository)
 
-`CASCADE_HOME=/autre/dossier` permet d'isoler ces données (tests, profils).
+`CASCADE_HOME=/other/folder` isolates this data (tests, profiles).
 
-Au premier lancement, un projet de démonstration (`~/.cascade/demo-project`, dépôt git créé
-automatiquement) et quatre tickets liés sont créés pour tester le flot immédiatement.
-Relancez avec `--no-seed` pour démarrer sans projet.
+On first launch, a demo project (`~/.cascade/demo-project`, a git repository created
+automatically) and four linked tickets are created so you can try the flow immediately.
+Run with `--no-seed` to start without a project.
 
 ---
 
-## Mode Dry-Run
+## Dry-Run mode
 
-**Activé par défaut** tant qu'aucune clé API n'est configurée (et forçable dans ⚙ Config).
-Aucun appel réseau, aucune écriture dans le workspace : les agents Spec/Coder simulent leur
-réflexion, lisent réellement l'arborescence du workspace, produisent des specs cohérentes et
-des listes de fichiers modifiés, avec des délais asynchrones pour visualiser le flot.
+**Enabled by default** until an API key is configured (and forceable in ⚙ Settings).
+No network call, no write to the workspace: the Spec/Coder agents simulate their reasoning,
+actually read the workspace tree, produce coherent specs and changed-file lists, with async
+delays so you can watch the flow.
 
-Le bandeau de chaque exécution le rappelle dans la console de l'agent.
+The banner of every run reminds you of this in the agent console.
 
-## Configurer un vrai modèle
+## Configuring a real model
 
-⚙ **Config** → **Langue** (français ou anglais) → Provider (`OpenRouter`, `OpenAI`,
-`Anthropic`, `Ollama`, custom) → modèle → clé API (vide pour Ollama local) → éventuellement
-`API base` (proxy, vLLM, LM Studio). Désactivez ensuite **Dry-Run**.
+⚙ **Settings** → **Language** (French or English) → Provider (`OpenRouter`, `OpenAI`,
+`Anthropic`, `Ollama`, custom) → model → API key (empty for local Ollama) → optionally
+`API base` (proxy, vLLM, LM Studio). Then turn **Dry-Run** off.
 
-Changer la langue enregistre la préférence et recharge l'interface ; logs et specs générées
-suivent la langue sélectionnée. Le code est intégralement en anglais, les textes visibles
-passent par `i18n.py`.
+Changing the language saves the preference and reloads the interface; logs and generated
+specs follow the selected language. The code is entirely in English, while user-facing text
+goes through `i18n.py`.
 
-Les agents utilisent alors `litellm.acompletion` avec tool-calling :
+Agents then use `litellm.acompletion` with tool-calling:
 
 - `list_files`, `read_file`, `write_file`, `run_shell_command`
-- chemins confinés au workspace (pas d'évasion `..`, `.git` interdit)
-- shell avec timeout et liste noire (`sudo`, `rm -rf`, `mkfs`, `dd if=`, `curl | sh`…)
+- paths confined to the workspace (no `..` escape, `.git` forbidden)
+- shell with a timeout and a blocklist (`sudo`, `rm -rf`, `mkfs`, `dd if=`, `curl | sh`…)
 
 ---
 
 ## Workflow
 
-0. **Sélecteur de projet** (header) — ajoutez un dépôt git (nom, préfixe des tickets, dossier,
-   racine de worktrees optionnelle). Le board, le DAG et le flot sont toujours cadrés sur le
-   projet actif ; le sélecteur permet de basculer instantanément entre projets. Les tickets
-   créés dans un projet avant l'introduction du multi-projet sont rattachés automatiquement à
-   l'ancien workspace au premier démarrage.
-1. **+ Nouveau ticket** — titre, intention brute, agent cible (`Spec`, `Architect`, `Coder`, `Reviewer`).
-   Le ticket appartient au projet actif ; son code prend le préfixe du projet (`API-1`, `WEB-2`…).
-2. Ouvrir la carte → **✨ Générer la Spec (Agent)** : l'agent inspecte le dépôt du projet et rédige
-   Contexte technique / Plan / Fichiers cibles / Critères d'acceptation.
-3. Éditer la spec, choisir les **dépendances** du même projet (les cycles et les liens
-   inter-projets sont refusés), puis **Valider & Passer à Prêt**.
-4. **▶ Lancer le flot** : le moteur trie le DAG, lance en parallèle les tickets `Prêt` dont tous
-   les parents sont `Terminé`, réévalue le graphe à chaque fin, et injecte aux enfants le résumé
-   et les fichiers modifiés des parents.
-5. À l'exécution, Cascade crée (ou réutilise) le **worktree du ticket** : branche `cascade/<code>`
-   dans `~/.cascade/worktrees/<clé-projet>/<code>/` (ou la racine configurée sur le projet).
-   La branche d'un ticket enfant est créée **depuis la branche de son parent**, donc il hérite
-   du travail déjà livré en amont. L'agent travaille exclusivement dans ce checkout ; le chemin
-   et la branche sont affichés dans l'onglet **Résultat**.
-6. `Auto-validation` ON → `Terminé` ; OFF → `En revue` (le flot se met en pause jusqu'à
-   validation humaine dans l'onglet **Résultat**).
+0. **Project selector** (header) — add a git repository (name, ticket prefix, folder,
+   optional worktree root). The board, the DAG and the flow are always scoped to the active
+   project; the selector switches between projects instantly. Tickets created before the
+   multi-project migration are attached to the old workspace automatically on first start.
+1. **+ New ticket** — title, raw intent, target agent (`Spec`, `Architect`, `Coder`, `Reviewer`).
+   The ticket belongs to the active project; its code uses the project prefix (`API-1`, `WEB-2`…).
+2. Open the card → **✨ Generate Spec (Agent)**: the agent inspects the project repository and
+   writes Technical context / Implementation plan / Target files / Acceptance criteria.
+3. Edit the spec, pick **dependencies** from the same project (cycles and cross-project links
+   are refused), then **Validate & move to Ready**.
+4. **▶ Run flow**: the engine sorts the DAG, starts in parallel the `Ready` tickets whose
+   parents are all `Done`, re-evaluates the graph after each completion, and injects into
+   children the summary and changed files of their parents.
+5. At execution time Cascade creates (or reuses) the **ticket worktree**: branch `cascade/<code>`
+   under `~/.cascade/worktrees/<project-key>/<code>/` (or the root configured on the project).
+   A child ticket's branch is created **from its parent's branch**, so it inherits work already
+   delivered upstream. The agent works exclusively in that checkout; the path and branch are
+   shown in the **Result** tab.
+6. `Auto-validation` ON → `Done`; OFF → `Review` (the flow pauses until human validation in
+   the **Result** tab).
 
-Cascade ne fusionne pas automatiquement : le travail de chaque ticket reste sur sa branche
-`cascade/<code>`, à relire puis merger (fast-forward possible dans l'ordre du DAG).
+Cascade does not merge automatically: each ticket's work stays on its `cascade/<code>` branch,
+to be reviewed then merged (fast-forward is possible following the DAG order).
 
-Le glisser-déposer entre colonnes met à jour le statut en base (la colonne *En cours* est
-pilotée par le moteur). La vue **Graphe DAG** (Mermaid) affiche l'ordre d'exécution, les
-goulots (2+ descendants) et signale les cycles. Le graphe se **déplace à la souris** (clic
-maintenu), se **zoome à la molette** (ou via la barre − / % / +), et se recadre au double-clic
-ou avec le bouton d'ajustement.
+Drag & drop between columns updates the status in the database (the *Running* column is driven
+by the flow engine). The **DAG graph** view (Mermaid) shows the execution order, bottlenecks
+(2+ descendants) and flags cycles. The graph **pans with the mouse** (click and hold), **zooms
+with the wheel** (or via the − / % / + bar), and refits on double-click or with the fit button.
 
 ---
 
 ## Architecture
 
 ```text
-main.py                 Point d'entrée NiceGUI (native / web, --reload)
-config.py               Config JSON validée par Pydantic (~/.cascade/config.json)
-i18n.py                 Catalogues FR/EN + helper `t()` pour tous les textes visibles
+main.py                 NiceGUI entry point (native / web, --reload)
+config.py               Pydantic-validated JSON config (~/.cascade/config.json)
+i18n.py                 FR/EN catalogs + `t()` helper for all user-facing text
 core/
-  models.py             ORM SQLAlchemy + DTOs Pydantic partagés (Projet, Ticket, worktree)
-  database.py           SQLite async/aiosqlite, projets, CRUD, logs, migrations, seed
-  dag_engine.py         Tri topologique, cycles, vagues, chemin critique, Mermaid
-  worktrees.py          Cycle de vie git worktree : création/réutilisation/nettoyage
-  orchestrator.py       Flot asyncio : parallélisme, réévaluation, contexte parents
+  models.py             SQLAlchemy ORM + shared Pydantic DTOs (Project, Ticket, worktree)
+  database.py           Async SQLite/aiosqlite, projects, CRUD, logs, migrations, seed
+  dag_engine.py         Topological sort, cycles, waves, critical path, Mermaid
+  worktrees.py          Git worktree lifecycle: create/reuse/clean up
+  orchestrator.py       Asyncio flow: parallelism, re-evaluation, parent context
 agents/
-  tools.py              Outils sandboxés + schémas de tool-calling
-  base_agent.py         Boucle ReAct/LLM, streaming de logs vers l'UI
-  spec_agent.py         Exploration du dépôt + rédaction de specs
+  tools.py              Sandboxed tools + tool-calling schemas
+  base_agent.py         ReAct/LLM loop, streaming logs to the UI
+  spec_agent.py         Repository exploration + spec writing
   dev_agent.py          Coder / Architect / Reviewer
 ui/
-  theme.py              Design system sombre (tokens, CSS, composants)
-  state.py              État partagé UI ↔ DB (projets, polling, mutations)
-  header.py             Sélecteur/création de projet, switch Kanban/DAG, flot, réglages
-  kanban_board.py       6 colonnes + drag & drop HTML5
-  dag_view.py           Rendu Mermaid + vagues d'exécution
-  ticket_drawer.py      Spec & liens, console live, résultat/worktree
-tests/                  DAG, persistance, isolation multi-projets, worktrees, i18n, dry-run
+  theme.py              Dark design system (tokens, CSS, components)
+  state.py              Shared UI ↔ DB state (projects, polling, mutations)
+  header.py             Project selector/creation, Kanban/DAG switch, flow, settings
+  kanban_board.py       6 columns + HTML5 drag & drop
+  dag_view.py           Mermaid rendering + execution waves
+  ticket_drawer.py      Spec & links, live console, result/worktree
+tests/                  DAG, persistence, multi-project isolation, worktrees, i18n, dry-run
 ```
 
-**Cycle de vie NiceGUI.** Aucune tâche de fond ne touche un élément UI : les agents écrivent
-uniquement en base, et un `ui.timer` (0,6 s) détecte les changements (`db.signature()`), met à
-jour l'état partagé puis rafraîchit les blocs `@ui.refreshable`. Les logs sont poussés
-incrémentalement dans `ui.log`. Cela évite `RuntimeError: The client ... has been deleted`.
+**NiceGUI lifecycle.** No background task touches a UI element: agents only write to the
+database, and a `ui.timer` (0.6 s) detects changes (`db.signature()`), updates the shared state
+then refreshes `@ui.refreshable` blocks. Logs are pushed incrementally into `ui.log`. This avoids
+`RuntimeError: The client ... has been deleted`.
 
 ---
 
@@ -147,21 +144,22 @@ incrémentalement dans `ui.log`. Cela évite `RuntimeError: The client ... has b
 uv run pytest
 ```
 
-Couvrent : détection de cycles, ordre topologique, vagues, chemin critique, assainissement
-Mermaid, CRUD SQLite, isolation multi-projets (codes, stats, dépendances inter-projets
-refusées), création/réutilisation d'un worktree par ticket, exécution complète d'un flot
-dry-run avec injection du contexte parent, génération de spec, adoption d'une base mono-
-workspace existante, complétude et cohérence des catalogues de traduction.
+Covered: cycle detection, topological order, waves, critical path, Mermaid sanitisation,
+SQLite CRUD, multi-project isolation (codes, stats, cross-project dependencies refused),
+per-ticket worktree creation/reuse, full dry-run flow with parent-context injection,
+spec generation, adoption of an existing single-workspace database, and translation catalog
+completeness and consistency.
 
-## Dépannage
+## Troubleshooting
 
-- **Fenêtre native absente** : `uv add pywebview` (déjà dans les dépendances) ; sur macOS la
-  première ouverture peut demander l'autorisation d'automatisation.
-- **Aucun agent ne démarre** : vérifiez qu'un projet est sélectionné et que son dossier existe
-  (icône dossier du header), et que le flot n'est pas déjà en cours ; un ticket `En cours`
-  résiduel est remis en `Prêt` au démarrage.
-- **Worktree impossible** : le projet doit être un dépôt git avec au moins un commit. Créez-le
-  via le dialogue projet (initialisation automatique) ou `git init && git commit --allow-empty`.
-  En attendant, l'agent s'exécute dans le dépôt principal avec un avertissement dans la console.
-- **Réinitialiser** : supprimer `~/.cascade/cascade.db` (projets et tickets) et éventuellement
-  `~/.cascade/worktrees/` — la config est conservée.
+- **No native window**: `uv add pywebview` (already in the dependencies); on macOS the first
+  launch may ask for automation permission.
+- **No agent starts**: check that a project is selected and its folder exists (folder icon in
+  the header), and that the flow is not already running; a leftover `Running` ticket is sent
+  back to `Ready` at startup.
+- **Worktree impossible**: the project must be a git repository with at least one commit.
+  Create it through the project dialog (automatic initialisation) or with
+  `git init && git commit --allow-empty`. In the meantime, the agent runs in the main
+  repository with a warning in the console.
+- **Reset**: delete `~/.cascade/cascade.db` (projects and tickets) and optionally
+  `~/.cascade/worktrees/` — the config is kept.
