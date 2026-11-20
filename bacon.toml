@@ -1,0 +1,47 @@
+# Bacon configuration — save a file, see the Rust app relaunch.
+#
+#   bacon          # type-check the workspace on every save (fast, default)
+#   bacon run      # build and relaunch the desktop app (hot reload loop)
+#   bacon test     # run the whole test suite
+#   bacon clippy   # lint, warnings are errors
+#
+# Keys inside bacon: c = check, r = run, t = test, l = clippy.
+
+default_job = "check"
+
+[jobs.check]
+command = ["cargo", "check", "--workspace", "--all-targets"]
+need_stdout = false
+watch = ["crates", "Cargo.toml"]
+
+[jobs.test]
+command = ["cargo", "test", "--workspace"]
+need_stdout = true
+watch = ["crates", "Cargo.toml"]
+default_watch = false
+
+[jobs.clippy]
+command = [
+    "cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings",
+]
+need_stdout = true
+watch = ["crates", "Cargo.toml"]
+default_watch = false
+
+# The long-running job: a build-then-exec runner so bacon's direct child *is*
+# the app. `cargo run` here would leave the previous window alive on every
+# save, because killing cargo does not kill the app it spawned.
+[jobs.run]
+command = ["./scripts/dev-run.sh"]
+need_stdout = true
+background = false
+on_change_strategy = "kill_then_restart"
+watch = ["crates", "Cargo.toml"]
+default_watch = false
+# SIGTERM, not bacon's default SIGKILL, so the app can close its SQLite handles.
+kill = ["kill", "-TERM"]
+
+[keybindings]
+r = "job:run"
+t = "job:test"
+l = "job:clippy"

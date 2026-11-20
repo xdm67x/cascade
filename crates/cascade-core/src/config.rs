@@ -1,0 +1,362 @@
+//! Persistent application configuration (`~/.cascade/config.json`).
+//!
+//! Settings editable from the Settings dialog live here: language, LLM
+//! provider, credentials and execution policy. Projects live in SQLite.
+//! The file is written with `0600` permissions because it can hold an API key.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::Language;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    Openrouter,
+    Openai,
+    Anthropic,
+    Ollama,
+    Custom,
+}
+
+impl Provider {
+    pub const ALL: [Provider; 5] = [
+        Provider::Openrouter,
+        Provider::Openai,
+        Provider::Anthropic,
+        Provider::Ollama,
+        Provider::Custom,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Provider::Openrouter => "openrouter",
+            Provider::Openai => "openai",
+            Provider::Anthropic => "anthropic",
+            Provider::Ollama => "ollama",
+            Provider::Custom => "custom",
+        }
+    }
+
+    pub fn parse(value: &str) -> Provider {
+        Provider::ALL
+            .into_iter()
+            .find(|provider| provider.as_str() == value)
+            .unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Openrouter => "OpenRouter",
+            Provider::Openai => "OpenAI",
+            Provider::Anthropic => "Anthropic",
+            Provider::Ollama => "Ollama (local)",
+            Provider::Custom => "OpenAI-compatible (custom)",
+        }
+    }
+
+    pub fn default_model(self) -> &'static str {
+        match self {
+            Provider::Openrouter => "anthropic/claude-sonnet-4.5",
+            Provider::Openai => "gpt-5.1",
+            Provider::Anthropic => "claude-sonnet-4-5",
+            Provider::Ollama => "qwen3-coder:30b",
+            Provider::Custom => "local-model",
+        }
+    }
+
+    /// Base URL used by the OpenAI-compatible chat client.
+    pub fn default_api_base(self) -> &'static str {
+        match self {
+            Provider::Openrouter => "https://openrouter.ai/api/v1",
+            Provider::Openai => "https://api.openai.com/v1",
+            Provider::Anthropic => "https://api.anthropic.com/v1",
+            Provider::Ollama => "http://localhost:11434/v1",
+            Provider::Custom => "",
+        }
+    }
+}
+
+/// Data locations, resolved once at start-up (`CASCADE_HOME` overrides).
+#[derive(Clone, Debug)]
+pub struct AppPaths {
+    pub home: PathBuf,
+}
+
+impl AppPaths {
+    pub fn resolve() -> AppPaths {
+        let home = std::env::var("CASCADE_HOME")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs_home().map(|home| home.join(".cascade")))
+            .unwrap_or_else(|| PathBuf::from(".cascade"));
+        AppPaths { home }
+    }
+
+    pub fn config(&self) -> PathBuf {
+        self.home.join("config.json")
+    }
+
+    pub fn database(&self) -> PathBuf {
+        self.home.join("cascade.db")
+    }
+
+    pub fn worktrees(&self) -> PathBuf {
+        self.home.join("worktrees")
+    }
+
+    pub fn demo_project(&self) -> PathBuf {
+        self.home.join("demo-project")
+    }
+
+    pub fn ensure(&self) -> std::io::Result<()> {
+        fs::create_dir_all(&self.home)
+    }
+}
+
+fn dirs_home() -> Option<PathBuf> {
+    std::env::var("HOME").ok().map(PathBuf::from)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    /// Legacy single-workspace path: only used to adopt old installations.
+    pub workspace_path: String,
+    pub language: Language,
+    pub active_project_id: Option<i64>,
+    pub provider: Provider,
+    pub model: String,
+    pub api_key: String,
+    pub api_base: String,
+    pub temperature: f32,
+    pub max_steps: u32,
+    pub max_parallel: u32,
+    pub shell_timeout: u64,
+    pub dry_run: bool,
+    pub auto_validate: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> AppConfig {
+        AppConfig {
+            workspace_path: dirs_home()
+                .map(|home| home.join("dev").to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            language: Language::Fr,
+            active_project_id: None,
+            provider: Provider::Openrouter,
+            model: Provider::Openrouter.default_model().to_string(),
+            api_key: String::new(),
+            api_base: String::new(),
+            temperature: 0.2,
+            max_steps: 14,
+            max_parallel: 3,
+            shell_timeout: 120,
+            dry_run: true,
+            auto_validate: true,
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn has_credentials(&self) -> bool {
+        if self.provider == Provider::Ollama {
+            return true;
+        }
+        !self.api_key.trim().is_empty()
+    }
+
+    /// Dry-run is forced while no credentials are available.
+    pub fn effective_dry_run(&self) -> bool {
+        self.dry_run || !self.has_credentials()
+    }
+
+    /// Model identifier sent to the provider (provider-prefixed when needed).
+    pub fn qualified_model(&self) -> String {
+        let model = self.model.trim();
+        let model = if model.is_empty() {
+            self.provider.default_model()
+        } else {
+            model
+        };
+        if model.contains('/') || self.provider == Provider::Custom {
+            return model.to_string();
+        }
+        match self.provider {
+            Provider::Openrouter => format!("openrouter/{model}"),
+            Provider::Openai => format!("openai/{model}"),
+            Provider::Anthropic => format!("anthropic/{model}"),
+            Provider::Ollama => model.to_string(),
+            Provider::Custom => model.to_string(),
+        }
+    }
+
+    /// Chat-completions base URL (explicit setting wins).
+    pub fn resolved_api_base(&self) -> String {
+        let base = self.api_base.trim();
+        if base.is_empty() {
+            self.provider.default_api_base().to_string()
+        } else {
+            base.trim_end_matches('/').to_string()
+        }
+    }
+
+    pub fn workspace(&self) -> PathBuf {
+        expand_tilde(&self.workspace_path)
+    }
+}
+
+pub fn expand_tilde(value: &str) -> PathBuf {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = dirs_home() {
+            return home.join(rest);
+        }
+    }
+    if trimmed == "~" {
+        if let Some(home) = dirs_home() {
+            return home;
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+/// Thread-safe, atomically-written JSON config store.
+#[derive(Debug)]
+pub struct ConfigManager {
+    path: PathBuf,
+    inner: RwLock<AppConfig>,
+}
+
+impl ConfigManager {
+    pub fn load(paths: &AppPaths) -> Arc<ConfigManager> {
+        let path = paths.config();
+        let config = read_config(&path).unwrap_or_default();
+        Arc::new(ConfigManager {
+            path,
+            inner: RwLock::new(config),
+        })
+    }
+
+    pub fn in_memory(config: AppConfig) -> Arc<ConfigManager> {
+        let mut config = config;
+        if config.model.trim().is_empty() {
+            config.model = config.provider.default_model().to_string();
+        }
+        Arc::new(ConfigManager {
+            path: PathBuf::new(),
+            inner: RwLock::new(config),
+        })
+    }
+
+    pub fn get(&self) -> AppConfig {
+        self.inner.read().expect("config lock poisoned").clone()
+    }
+
+    pub fn language(&self) -> Language {
+        self.inner.read().expect("config lock poisoned").language
+    }
+
+    /// Apply `changes` on top of the current config and persist it.
+    pub fn update(&self, changes: impl FnOnce(&mut AppConfig)) -> AppConfig {
+        let mut guard = self.inner.write().expect("config lock poisoned");
+        changes(&mut guard);
+        if guard.model.trim().is_empty() {
+            guard.model = guard.provider.default_model().to_string();
+        }
+        let snapshot = guard.clone();
+        drop(guard);
+        if !self.path.as_os_str().is_empty() {
+            let _ = write_config(&self.path, &snapshot);
+        }
+        snapshot
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn read_config(path: &Path) -> Option<AppConfig> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut parsed: AppConfig = serde_json::from_str(&text).ok()?;
+    if parsed.model.trim().is_empty() {
+        parsed.model = parsed.provider.default_model().to_string();
+    }
+    Some(parsed)
+}
+
+fn write_config(path: &Path, config: &AppConfig) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let body = serde_json::to_string_pretty(config)?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dry_run_is_forced_without_credentials() {
+        let mut config = AppConfig {
+            dry_run: false,
+            ..AppConfig::default()
+        };
+        assert!(config.effective_dry_run());
+        config.api_key = "sk-test".into();
+        assert!(!config.effective_dry_run());
+        config.provider = Provider::Ollama;
+        config.api_key.clear();
+        assert!(!config.effective_dry_run());
+    }
+
+    #[test]
+    fn model_is_prefixed_once() {
+        let mut config = AppConfig {
+            model: "gpt-5.1".into(),
+            provider: Provider::Openai,
+            ..AppConfig::default()
+        };
+        assert_eq!(config.qualified_model(), "openai/gpt-5.1");
+        config.model = "openrouter/anthropic/claude".into();
+        assert_eq!(config.qualified_model(), "openrouter/anthropic/claude");
+    }
+
+    #[test]
+    fn unknown_language_falls_back_to_french() {
+        let config: AppConfig = serde_json::from_str(r#"{"language":"de"}"#).unwrap_or_default();
+        assert_eq!(config.language, Language::Fr);
+    }
+
+    #[test]
+    fn config_round_trips_through_json() {
+        let dir = std::env::temp_dir().join(format!("cascade-cfg-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let paths = AppPaths { home: dir.clone() };
+        let manager = ConfigManager::load(&paths);
+        manager.update(|config| {
+            config.api_key = "secret".into();
+            config.language = Language::En;
+        });
+        let reloaded = ConfigManager::load(&paths);
+        assert_eq!(reloaded.get().language, Language::En);
+        assert_eq!(reloaded.get().api_key, "secret");
+        let _ = fs::remove_dir_all(dir);
+    }
+}

@@ -1,14 +1,13 @@
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-.DS_Store
+# Rust build output
+/target/
+
+# Packaged app and installer
+dist/
+
+# Local data, if anyone points CASCADE_HOME at the repo
 *.db
 *.db-wal
 *.db-shm
 
-# PyInstaller / packaging
-build/
-dist/
-*.spec.bak
+# macOS
+.DS_Store

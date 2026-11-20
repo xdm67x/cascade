@@ -1,8 +1,8 @@
 name: Release
 
-# Builds the single-file macOS (Apple silicon) app bundle whenever a v* tag
-# lands on main, packages it as a DMG and attaches it to the release for that
-# tag. The tag must match the `version` in pyproject.toml.
+# Builds the macOS (Apple silicon) Cascade.app whenever a v* tag lands on main,
+# packages it as a DMG and attaches it to the release. The tag must match the
+# workspace `version` in Cargo.toml.
 on:
   push:
     tags:
@@ -20,7 +20,7 @@ jobs:
     name: Build Cascade.app (arm64)
     runs-on: macos-latest
     steps:
-      # Actions are pinned to the latest release tags, by commit SHA.
+      # Actions are pinned to release tags, by commit SHA where one is known.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -39,32 +39,30 @@ jobs:
             exit 1
           fi
 
-      - name: Check the tag matches pyproject version
+      - name: Check the tag matches the Cargo version
         run: |
-          version=$(grep -m1 '^version' pyproject.toml | cut -d'"' -f2)
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match project version ${version}"
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo version ${version}"
             exit 1
           fi
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          components: clippy
+
+      - name: Cache the cargo build
+        uses: Swatinem/rust-cache@v2
 
       - name: Tests
-        run: |
-          uv sync --frozen
-          uv run --frozen pytest
+        run: cargo test --workspace
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Build bundle and DMG
-        run: ./scripts/build_macos.sh
-
-      - name: Checksums
-        run: |
-          cd dist
-          shasum -a 256 ./*.dmg > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+        run: ./scripts/bundle_macos.sh
 
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:

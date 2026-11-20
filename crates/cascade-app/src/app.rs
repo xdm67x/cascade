@@ -1,0 +1,1169 @@
+//! Cascade desktop application: shared state, header, layout and the polling
+//! loop that keeps the views in sync with the SQLite database and the agent
+//! orchestrator.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::*;
+
+use cascade_core::config::{AppPaths, ConfigManager};
+use cascade_core::db::{Database, TicketPatch};
+use cascade_core::i18n::{Language, t};
+use cascade_core::models::{
+    Edge, FlowState, LogEntry, LogLevel, Project, Role, Stats, Status, Ticket,
+};
+use cascade_core::orchestrator::Orchestrator;
+use cascade_core::theme as th;
+use cascade_core::i18n;
+
+use crate::forms::{NewProjectForm, NewTicketForm, SettingsForm};
+use crate::widgets::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Kanban,
+    Dag,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DrawerTab {
+    Spec,
+    Console,
+    Result,
+}
+
+#[derive(Clone, PartialEq)]
+pub enum Modal {
+    NewTicket,
+    NewProject,
+    Settings,
+    ConfirmDelete(i64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Positive,
+    Warning,
+    Negative,
+}
+
+pub struct Toast {
+    pub message: String,
+    pub kind: ToastKind,
+    pub serial: u64,
+}
+
+/// Pan/zoom state of the native DAG canvas.
+#[derive(Clone, Copy)]
+pub struct DagCamera {
+    pub zoom: f32,
+    pub offset: Point<Pixels>,
+    pub dragging: bool,
+    pub fitted: bool,
+    pub drag_start: Point<Pixels>,
+    pub drag_origin: Point<Pixels>,
+}
+
+impl Default for DagCamera {
+    fn default() -> Self {
+        DagCamera {
+            zoom: 1.0,
+            offset: Point::default(),
+            dragging: false,
+            fitted: false,
+            drag_start: Point::default(),
+            drag_origin: Point::default(),
+        }
+    }
+}
+
+pub struct Cascade {
+    pub db: Arc<Database>,
+    pub orchestrator: Arc<Orchestrator>,
+    pub config: Arc<ConfigManager>,
+    #[allow(dead_code)]
+    pub paths: AppPaths,
+
+    pub projects: Vec<Project>,
+    pub active_project_id: Option<i64>,
+    pub tickets: Vec<Ticket>,
+    pub edges: Vec<Edge>,
+    pub stats: Stats,
+    pub signature: String,
+    pub flow: FlowState,
+
+    pub view: View,
+    pub selected: Option<i64>,
+    pub tab: DrawerTab,
+    pub logs: Vec<LogEntry>,
+    pub log_cursor: i64,
+
+    pub dag: DagCamera,
+    #[allow(dead_code)]
+    pub scroll_board: ScrollHandle,
+    pub scroll_console: ScrollHandle,
+
+    pub modal: Option<Modal>,
+    pub toast: Option<Toast>,
+    toast_serial: u64,
+
+    pub drawer_title: Entity<InputState>,
+    pub drawer_intent: Entity<TextareaState>,
+    pub drawer_spec: Entity<TextareaState>,
+    pub drawer_form_ticket: Option<i64>,
+
+    pub new_ticket: NewTicketForm,
+    pub new_project: NewProjectForm,
+    pub settings: SettingsForm,
+    settings_loaded: bool,
+}
+
+impl Cascade {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let paths = AppPaths::resolve();
+        paths.ensure().ok();
+        let config = ConfigManager::load(&paths);
+        let seed = std::env::var("CASCADE_NO_SEED").is_err();
+        let db = Database::open(paths.clone(), config.clone(), seed)
+            .expect("failed to open the Cascade database");
+        let orchestrator = Orchestrator::new(db.clone());
+
+        let mut app = Cascade {
+            db: db.clone(),
+            orchestrator,
+            config,
+            paths,
+            projects: Vec::new(),
+            active_project_id: None,
+            tickets: Vec::new(),
+            edges: Vec::new(),
+            stats: Stats::default(),
+            signature: String::new(),
+            flow: FlowState::default(),
+            view: View::Kanban,
+            selected: None,
+            tab: DrawerTab::Spec,
+            logs: Vec::new(),
+            log_cursor: 0,
+            dag: DagCamera::default(),
+            scroll_board: ScrollHandle::new(),
+            scroll_console: ScrollHandle::new(),
+            modal: None,
+            toast: None,
+            toast_serial: 0,
+            drawer_title: cx.new(|cx| InputState::new(window, cx)),
+            drawer_intent: cx.new(|cx| TextareaState::new(window, cx)),
+            drawer_spec: cx.new(|cx| TextareaState::new(window, cx)),
+            drawer_form_ticket: None,
+            new_ticket: NewTicketForm::new(window, cx),
+            new_project: NewProjectForm::new(window, cx),
+            settings: SettingsForm::new(window, cx),
+            settings_loaded: false,
+        };
+        app.reload();
+        app.apply_debug_view();
+        app.start_polling(cx);
+        app
+    }
+
+    /// Open a view without clicking around: `CASCADE_DEBUG_VIEW=dag`,
+    /// `drawer`, `console`, `result`, `new-ticket`, `new-project`, `settings`.
+    /// Used for design review and screenshot harnesses.
+    fn apply_debug_view(&mut self) {
+        let Ok(view) = std::env::var("CASCADE_DEBUG_VIEW") else {
+            return;
+        };
+        let first = self.tickets.first().map(|ticket| ticket.id);
+        match view.as_str() {
+            "dag" => self.view = View::Dag,
+            "drawer" => self.selected = first,
+            "console" => {
+                self.selected = first;
+                self.tab = DrawerTab::Console;
+            }
+            "result" => {
+                self.selected = first;
+                self.tab = DrawerTab::Result;
+            }
+            "new-ticket" => self.modal = Some(Modal::NewTicket),
+            "new-project" => self.modal = Some(Modal::NewProject),
+            "settings" => self.modal = Some(Modal::Settings),
+            _ => {}
+        }
+        if let Some(id) = self.selected {
+            if let Ok(entries) = self.db.logs(id, 0, 600) {
+                self.log_cursor = entries.last().map(|entry| entry.id).unwrap_or(0);
+                self.logs = entries;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ //
+    // Data
+    // ------------------------------------------------------------------ //
+
+    pub fn language(&self) -> Language {
+        self.config.language()
+    }
+
+    pub fn tr(&self, key: &str) -> String {
+        t(self.language(), key, &[])
+    }
+
+    pub fn project(&self) -> Option<&Project> {
+        let id = self.active_project_id?;
+        self.projects.iter().find(|project| project.id == id)
+    }
+
+    pub fn ticket(&self, id: i64) -> Option<&Ticket> {
+        self.tickets.iter().find(|ticket| ticket.id == id)
+    }
+
+    pub fn selected_ticket(&self) -> Option<&Ticket> {
+        self.selected.and_then(|id| self.ticket(id))
+    }
+
+    pub fn reload(&mut self) {
+        self.projects = self.db.list_projects().unwrap_or_default();
+        let configured = self.config.get().active_project_id;
+        let ids: Vec<i64> = self.projects.iter().map(|project| project.id).collect();
+        self.active_project_id = configured
+            .filter(|id| ids.contains(id))
+            .or_else(|| ids.first().copied());
+        if let Some(id) = self.active_project_id {
+            if configured != Some(id) {
+                let _ = self.db.set_active_project(Some(id));
+            }
+        }
+        self.reload_board();
+        self.flow = self.orchestrator.snapshot();
+    }
+
+    pub fn reload_board(&mut self) {
+        self.tickets = self
+            .db
+            .list_tickets(self.active_project_id)
+            .unwrap_or_default();
+        self.edges = self.db.edges(self.active_project_id).unwrap_or_default();
+        self.stats = self.db.stats(self.active_project_id).unwrap_or_default();
+        self.signature = self
+            .db
+            .signature(self.active_project_id)
+            .unwrap_or_default();
+        if let Some(id) = self.selected {
+            if self.ticket(id).is_none() {
+                self.selected = None;
+            }
+        }
+    }
+
+    fn start_polling(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(350))
+                    .await;
+                let alive = this.update(cx, |this, cx| this.poll(cx)).is_ok();
+                if !alive {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn poll(&mut self, cx: &mut Context<Self>) {
+        let signature = self
+            .db
+            .signature(self.active_project_id)
+            .unwrap_or_default();
+        let flow = self.orchestrator.snapshot();
+        let flow_changed = flow.running != self.flow.running
+            || flow.active != self.flow.active
+            || flow.message != self.flow.message;
+        if signature != self.signature {
+            self.reload();
+            cx.notify();
+        } else if flow_changed {
+            self.flow = flow;
+            cx.notify();
+        }
+        self.poll_logs(cx);
+    }
+
+    fn poll_logs(&mut self, cx: &mut Context<Self>) {
+        let Some(ticket_id) = self.selected else {
+            return;
+        };
+        if let Ok(entries) = self.db.logs(ticket_id, self.log_cursor, 400) {
+            if !entries.is_empty() {
+                self.log_cursor = entries
+                    .last()
+                    .map(|entry| entry.id)
+                    .unwrap_or(self.log_cursor);
+                self.logs.extend(entries);
+                if self.logs.len() > 1200 {
+                    let excess = self.logs.len() - 1200;
+                    self.logs.drain(0..excess);
+                }
+                if self.tab == DrawerTab::Console {
+                    self.scroll_console.scroll_to_bottom();
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub fn toast(&mut self, message: impl Into<String>, kind: ToastKind, cx: &mut Context<Self>) {
+        self.toast_serial += 1;
+        let serial = self.toast_serial;
+        self.toast = Some(Toast {
+            message: message.into(),
+            kind,
+            serial,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(4200))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.toast.as_ref().map(|toast| toast.serial) == Some(serial) {
+                    this.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------ //
+    // Navigation
+    // ------------------------------------------------------------------ //
+
+    pub fn select(&mut self, ticket_id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected = ticket_id;
+        self.logs.clear();
+        self.log_cursor = 0;
+        self.tab = DrawerTab::Spec;
+        self.drawer_form_ticket = None;
+        if let Some(id) = ticket_id {
+            self.load_drawer_form(id, window, cx);
+            if let Ok(entries) = self.db.logs(id, 0, 600) {
+                self.log_cursor = entries.last().map(|entry| entry.id).unwrap_or(0);
+                self.logs = entries;
+            }
+        }
+        cx.notify();
+    }
+
+    fn load_drawer_form(&mut self, ticket_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drawer_form_ticket == Some(ticket_id) {
+            return;
+        }
+        self.drawer_form_ticket = Some(ticket_id);
+        let Some(ticket) = self.ticket(ticket_id) else {
+            return;
+        };
+        let title = ticket.title.clone();
+        let intent = ticket.intent.clone();
+        let spec = ticket.spec.clone();
+        self.drawer_title
+            .update(cx, |state, cx| state.set_value(title, window, cx));
+        self.drawer_intent
+            .update(cx, |state, cx| state.set_value(intent, window, cx));
+        self.drawer_spec
+            .update(cx, |state, cx| state.set_value(spec, window, cx));
+    }
+
+    pub fn switch_project(&mut self, project_id: i64, cx: &mut Context<Self>) {
+        let _ = self.db.set_active_project(Some(project_id));
+        self.active_project_id = Some(project_id);
+        self.selected = None;
+        self.drawer_form_ticket = None;
+        self.dag = DagCamera::default();
+        self.reload();
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------ //
+    // Mutations
+    // ------------------------------------------------------------------ //
+
+    pub fn move_ticket(&mut self, ticket_id: i64, status: Status, cx: &mut Context<Self>) {
+        let language = self.language();
+        let Some(ticket) = self.ticket(ticket_id).cloned() else {
+            return;
+        };
+        if ticket.status == status {
+            return;
+        }
+        if ticket.status == Status::Running {
+            self.toast(
+                t(language, "state.ticket_locked", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        if status == Status::Running {
+            self.toast(
+                t(language, "state.running_managed", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        let _ = self.db.set_status(ticket_id, status);
+        let _ = self.db.add_log(
+            ticket_id,
+            LogLevel::Info,
+            &t(
+                language,
+                "state.status_changed",
+                &[
+                    ("old", &i18n::status_label(language, ticket.status.as_str())),
+                    ("new", &i18n::status_label(language, status.as_str())),
+                ],
+            ),
+            "",
+        );
+        self.reload_board();
+        cx.notify();
+    }
+
+    pub fn delete_ticket(&mut self, ticket_id: i64, cx: &mut Context<Self>) {
+        let language = self.language();
+        let code = self
+            .ticket(ticket_id)
+            .map(|ticket| ticket.code.clone())
+            .unwrap_or_else(|| t(language, "state.ticket", &[]));
+        let _ = self.db.delete_ticket(ticket_id);
+        if self.selected == Some(ticket_id) {
+            self.selected = None;
+            self.drawer_form_ticket = None;
+        }
+        self.reload_board();
+        self.toast(
+            t(language, "state.ticket_deleted", &[("code", &code)]),
+            ToastKind::Info,
+            cx,
+        );
+    }
+
+    pub fn save_ticket(&mut self, cx: &mut Context<Self>) -> bool {
+        let language = self.language();
+        let Some(ticket_id) = self.selected else {
+            return false;
+        };
+        let title = self.drawer_title.read(cx).value().to_string();
+        let intent = self.drawer_intent.read(cx).value().to_string();
+        let spec = self.drawer_spec.read(cx).value().to_string();
+        let patch = TicketPatch {
+            title: Some(title.trim().to_string()),
+            intent: Some(intent),
+            spec: Some(spec),
+            ..Default::default()
+        };
+        match self.db.update_ticket(ticket_id, &patch) {
+            Ok(_) => {
+                self.reload_board();
+                self.toast(
+                    t(language, "drawer.ticket_saved", &[]),
+                    ToastKind::Positive,
+                    cx,
+                );
+                true
+            }
+            Err(error) => {
+                self.toast(error.to_string(), ToastKind::Negative, cx);
+                false
+            }
+        }
+    }
+
+    pub fn validate_ticket(&mut self, cx: &mut Context<Self>) {
+        let language = self.language();
+        let Some(ticket_id) = self.selected else {
+            return;
+        };
+        let spec = self.drawer_spec.read(cx).value().to_string();
+        if spec.trim().is_empty() {
+            self.toast(
+                t(language, "drawer.spec_required", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        if !self.save_ticket(cx) {
+            return;
+        }
+        let _ = self.db.set_status(ticket_id, Status::Ready);
+        let _ = self.db.add_log(
+            ticket_id,
+            LogLevel::Success,
+            &t(language, "drawer.log_spec_validated", &[]),
+            "",
+        );
+        let code = self
+            .ticket(ticket_id)
+            .map(|ticket| ticket.code.clone())
+            .unwrap_or_default();
+        self.reload_board();
+        self.toast(
+            t(language, "drawer.ticket_ready", &[("code", &code)]),
+            ToastKind::Positive,
+            cx,
+        );
+    }
+
+    pub fn set_dependencies(&mut self, parents: Vec<i64>, cx: &mut Context<Self>) {
+        let Some(ticket_id) = self.selected else {
+            return;
+        };
+        match self.db.set_dependencies(ticket_id, &parents) {
+            Ok((true, message)) => {
+                self.reload_board();
+                self.toast(message, ToastKind::Info, cx);
+            }
+            Ok((false, message)) => self.toast(message, ToastKind::Negative, cx),
+            Err(error) => self.toast(error.to_string(), ToastKind::Negative, cx),
+        }
+    }
+
+    pub fn set_role(&mut self, role: Role, cx: &mut Context<Self>) {
+        let Some(ticket_id) = self.selected else {
+            return;
+        };
+        let _ = self.db.update_ticket(
+            ticket_id,
+            &TicketPatch {
+                agent_role: Some(role),
+                ..Default::default()
+            },
+        );
+        self.reload_board();
+        cx.notify();
+    }
+
+    pub fn start_flow(&mut self, cx: &mut Context<Self>) {
+        let (ok, message) = self.orchestrator.start_flow(self.active_project_id);
+        self.flow = self.orchestrator.snapshot();
+        self.toast(
+            message,
+            if ok {
+                ToastKind::Positive
+            } else {
+                ToastKind::Warning
+            },
+            cx,
+        );
+        self.reload_board();
+        cx.notify();
+    }
+
+    pub fn stop_flow(&mut self, cx: &mut Context<Self>) {
+        let (ok, message) = self.orchestrator.stop_flow();
+        self.flow = self.orchestrator.snapshot();
+        self.toast(
+            message,
+            if ok {
+                ToastKind::Info
+            } else {
+                ToastKind::Warning
+            },
+            cx,
+        );
+        self.reload_board();
+        cx.notify();
+    }
+
+    pub fn run_ticket(&mut self, ticket_id: i64, cx: &mut Context<Self>) {
+        let (ok, message) = self.orchestrator.run_ticket(ticket_id);
+        self.toast(
+            message,
+            if ok {
+                ToastKind::Positive
+            } else {
+                ToastKind::Warning
+            },
+            cx,
+        );
+        self.reload_board();
+        cx.notify();
+    }
+
+    pub fn generate_spec(&mut self, cx: &mut Context<Self>) {
+        let language = self.language();
+        let Some(ticket_id) = self.selected else {
+            return;
+        };
+        if self.orchestrator.is_active(ticket_id) {
+            self.toast(t(language, "flow.spec_busy", &[]), ToastKind::Warning, cx);
+            return;
+        }
+        self.toast(
+            t(language, "drawer.spec_generating", &[]),
+            ToastKind::Info,
+            cx,
+        );
+        self.orchestrator.spawn_spec(ticket_id);
+    }
+
+    pub fn accept_work(&mut self, cx: &mut Context<Self>) {
+        let language = self.language();
+        let Some(ticket_id) = self.selected else {
+            return;
+        };
+        let _ = self.db.set_status(ticket_id, Status::Done);
+        let _ = self.db.add_log(
+            ticket_id,
+            LogLevel::Success,
+            &t(language, "drawer.work_approved", &[]),
+            "",
+        );
+        self.reload_board();
+        self.toast(
+            t(language, "drawer.ticket_done", &[]),
+            ToastKind::Positive,
+            cx,
+        );
+    }
+
+    pub fn reject_work(&mut self, cx: &mut Context<Self>) {
+        let language = self.language();
+        let Some(ticket_id) = self.selected else {
+            return;
+        };
+        let _ = self.db.set_status(ticket_id, Status::Ready);
+        let _ = self.db.add_log(
+            ticket_id,
+            LogLevel::Warn,
+            &t(language, "drawer.work_rejected", &[]),
+            "",
+        );
+        self.reload_board();
+        cx.notify();
+    }
+
+    pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
+        let language = self.language();
+        let Some(ticket_id) = self.selected else {
+            return;
+        };
+        let _ = self.db.clear_logs(ticket_id);
+        self.logs.clear();
+        self.log_cursor = 0;
+        self.toast(
+            t(language, "drawer.console_cleared", &[]),
+            ToastKind::Info,
+            cx,
+        );
+    }
+
+    // ------------------------------------------------------------------ //
+    // Header
+    // ------------------------------------------------------------------ //
+
+    fn header(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = self.language();
+        let flow = self.flow.clone();
+        let running = flow.running || flow.stopping;
+        let active_project = self.project().cloned();
+        let project_label = active_project
+            .as_ref()
+            .map(|project| project.label())
+            .unwrap_or_else(|| self.tr("header.no_project_hint"));
+        let projects: Vec<Project> = self.projects.clone();
+        let active_id = self.active_project_id;
+        let view = self.view;
+        let message = if flow.message.is_empty() {
+            if running {
+                self.tr("header.flow_running")
+            } else {
+                self.tr("header.idle")
+            }
+        } else {
+            flow.message.clone()
+        };
+        let message = if flow.active.is_empty() {
+            message
+        } else {
+            t(
+                language,
+                "header.active_agents",
+                &[
+                    ("count", &flow.active.len().to_string()),
+                    ("message", &message),
+                ],
+            )
+        };
+
+        let project_button = select_field(
+            "project-select",
+            &self.tr("header.project"),
+            &project_label,
+            cx,
+        )
+        .w(px(240.0))
+        .dropdown_menu({
+            let projects = projects.clone();
+            let view = cx.entity().downgrade();
+            let manage_label = t(Language::Fr, "header.manage_projects", &[]);
+            move |menu, _window, _cx| {
+                let mut menu = menu.min_w(px(260.0));
+                for project in projects.iter() {
+                    let id = project.id;
+                    let label = project.label();
+                    let checked = active_id == Some(id);
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
+                        move |_, _window, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| this.switch_project(id, cx));
+                        },
+                    ));
+                }
+                menu = menu.separator();
+                let view = view.clone();
+                menu.item(PopupMenuItem::new(manage_label.clone()).on_click(
+                    move |_, _window, cx: &mut App| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.open_modal(Modal::NewProject, cx);
+                        });
+                    },
+                ))
+            }
+        });
+
+        let mut pill = div()
+            .flex()
+            .items_center()
+            .gap(px(7.0))
+            .px(px(11.0))
+            .py(px(5.0))
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(th::BORDER))
+            .bg(rgb(th::SURFACE))
+            .max_w(px(340.0))
+            .child(if running {
+                dot_pulse()
+            } else {
+                dot(th::FAINT, 6.0)
+            })
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(if running {
+                        rgb(th::WARNING_TEXT)
+                    } else {
+                        rgb(th::MUTED)
+                    })
+                    .truncate()
+                    .child(message),
+            );
+        if running {
+            pill = pill
+                .border_color(rgb(th::WARNING).opacity(0.35))
+                .bg(rgb(th::WARNING).opacity(0.07));
+        }
+
+        let run_button = if running {
+            danger_button(
+                "stop-flow",
+                self.tr("header.stop"),
+                Some(IconName::Square),
+                cx,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.stop_flow(cx)))
+        } else {
+            primary_button(
+                "run-flow",
+                self.tr("header.run_flow"),
+                Some(IconName::Play),
+                cx,
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.start_flow(cx)))
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .h(px(th::HEADER_HEIGHT))
+            .flex_shrink_0()
+            .px(px(20.0))
+            .bg(rgb(0x0E1117))
+            .border_b_1()
+            .border_color(rgb(th::BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(11.0))
+                    .child(brand_mark())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(0.0))
+                            .child(strong("Cascade", 16.0, th::TEXT))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(th::FAINT))
+                                    .child("AGENTIC FLOW"),
+                            ),
+                    ),
+            )
+            .child(project_button)
+            .child(
+                icon_button("add-project", IconName::FolderPlus, th::FAINT, cx)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.open_modal(Modal::NewProject, cx);
+                    })),
+            )
+            .child(v_divider(26.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .p(px(3.0))
+                    .rounded(px(th::RADIUS_MD))
+                    .bg(rgb(th::SURFACE))
+                    .border_1()
+                    .border_color(rgb(th::BORDER))
+                    .child(
+                        segment(
+                            "view-kanban",
+                            &self.tr("header.kanban"),
+                            view == View::Kanban,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view = View::Kanban;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        segment("view-dag", &self.tr("header.dag"), view == View::Dag, cx)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.view = View::Dag;
+                                this.dag.fitted = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(pill)
+            .child(run_button)
+            .child(
+                icon_button("settings", IconName::Settings, th::MUTED, cx).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.open_settings(window, cx);
+                    }),
+                ),
+            )
+            .child(
+                ghost_button(
+                    "new-ticket",
+                    self.tr("header.new_ticket"),
+                    Some(IconName::Plus),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.open_modal(Modal::NewTicket, cx);
+                })),
+            )
+    }
+
+    // ------------------------------------------------------------------ //
+    // Modals
+    // ------------------------------------------------------------------ //
+
+    pub fn open_modal(&mut self, modal: Modal, cx: &mut Context<Self>) {
+        self.modal = Some(modal);
+        cx.notify();
+    }
+
+    pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.modal = None;
+        self.settings_loaded = false;
+        cx.notify();
+    }
+
+    fn modal_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let modal = self.modal.clone()?;
+        if modal == Modal::Settings && !self.settings_loaded {
+            let config = self.config.get();
+            self.settings.load(&config, window, cx);
+            self.settings_loaded = true;
+        }
+        let (title, subtitle, width) = match &modal {
+            Modal::NewTicket => (self.tr("ticket.title"), self.tr("ticket.subtitle"), 560.0),
+            Modal::NewProject => (
+                self.tr("project.title"),
+                self.tr("project.subtitle"),
+                560.0,
+            ),
+            Modal::Settings => (
+                self.tr("settings.title"),
+                self.tr("settings.subtitle"),
+                640.0,
+            ),
+            Modal::ConfirmDelete(_) => (
+                self.tr("drawer.delete_title"),
+                String::new(),
+                430.0,
+            ),
+        };
+        let body: AnyElement = match modal {
+            Modal::NewTicket => self.new_ticket_body(cx),
+            Modal::NewProject => self.new_project_body(cx),
+            Modal::Settings => self.settings_body(cx),
+            Modal::ConfirmDelete(ticket_id) => {
+                let code = self
+                    .ticket(ticket_id)
+                    .map(|ticket| ticket.code.clone())
+                    .unwrap_or_default();
+                crate::widgets::body(
+                    t(self.language(), "drawer.delete_body", &[("code", &code)]),
+                    12.5,
+                    th::MUTED,
+                )
+                .into_any_element()
+            }
+        };
+
+        let card = div()
+            .flex()
+            .flex_col()
+            .w(px(width))
+            .max_h(px(740.0))
+            .rounded(px(th::RADIUS_XL))
+            .bg(rgb(th::SURFACE))
+            .border_1()
+            .border_color(rgb(th::BORDER_STRONG))
+            .shadow_2xl()
+            .overflow_hidden()
+            .occlude()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(20.0))
+                    .py(px(16.0))
+                    .border_b_1()
+                    .border_color(rgb(th::BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(strong(title, 15.0, th::TEXT))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(rgb(th::MUTED))
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        icon_button("modal-close", IconName::X, th::MUTED, cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("modal-body")
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .px(px(20.0))
+                    .py(px(18.0))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+            .child(self.modal_footer(&modal, cx));
+
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(0x000000).opacity(0.55))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.close_modal(cx)),
+                )
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    fn modal_footer(&mut self, modal: &Modal, cx: &mut Context<Self>) -> impl IntoElement {
+        let language = self.language();
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t_1()
+            .border_color(rgb(th::BORDER))
+            .child(
+                ghost_button("modal-cancel", t(language, "common.cancel", &[]), None, cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
+            );
+        match modal {
+            Modal::NewTicket => footer.child(
+                primary_button(
+                    "modal-create-ticket",
+                    self.tr("ticket.create"),
+                    Some(IconName::Plus),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.submit_new_ticket(window, cx))),
+            ),
+            Modal::NewProject => footer.child(
+                primary_button(
+                    "modal-create-project",
+                    self.tr("project.submit"),
+                    Some(IconName::FolderPlus),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.submit_new_project(cx))),
+            ),
+            Modal::Settings => footer.child(
+                primary_button(
+                    "modal-save",
+                    self.tr("common.save"),
+                    Some(IconName::Save),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.submit_settings(cx))),
+            ),
+            Modal::ConfirmDelete(ticket_id) => {
+                let id = *ticket_id;
+                footer.child(
+                    danger_button(
+                        "modal-delete",
+                        t(language, "common.delete", &[]),
+                        Some(IconName::Trash),
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.close_modal(cx);
+                        this.delete_ticket(id, cx);
+                    })),
+                )
+            }
+        }
+    }
+
+    fn toast_layer(&self) -> Option<AnyElement> {
+        let toast = self.toast.as_ref()?;
+        let color = match toast.kind {
+            ToastKind::Info => th::ACCENT_SOFT,
+            ToastKind::Positive => th::SUCCESS_TEXT,
+            ToastKind::Warning => th::WARNING_TEXT,
+            ToastKind::Negative => th::DANGER_TEXT,
+        };
+        Some(
+            div()
+                .absolute()
+                .bottom(px(18.0))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .px(px(14.0))
+                        .py(px(9.0))
+                        .rounded(px(th::RADIUS_MD))
+                        .bg(rgb(th::SURFACE_3))
+                        .border_1()
+                        .border_color(rgb(th::BORDER_STRONG))
+                        .shadow_lg()
+                        .child(dot(color, 7.0))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(rgb(th::TEXT))
+                                .max_w(px(620.0))
+                                .child(toast.message.clone()),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn dot_pulse() -> Div {
+    div()
+        .w(px(6.0))
+        .h(px(6.0))
+        .rounded_full()
+        .bg(rgb(th::WARNING))
+        .flex_shrink_0()
+}
+
+impl Render for Cascade {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Keep the drawer form in sync when the selection changed elsewhere.
+        if let Some(id) = self.selected {
+            self.load_drawer_form(id, window, cx);
+        }
+        let header = self.header(window, cx);
+        let content: AnyElement = match self.view {
+            View::Kanban => self.board(window, cx).into_any_element(),
+            View::Dag => self.dag_view(window, cx).into_any_element(),
+        };
+        let drawer = self.selected.map(|_| self.drawer(window, cx));
+        let modal = self.modal_layer(window, cx);
+        let toast = self.toast_layer();
+
+        let mut root = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(th::BG))
+            .font_family(th::FONT_UI)
+            .text_color(rgb(th::TEXT))
+            .child(header)
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_hidden()
+                    .child(content)
+                    .children(drawer),
+            );
+        if let Some(modal) = modal {
+            root = root.child(modal);
+        }
+        if let Some(toast) = toast {
+            root = root.child(toast);
+        }
+        root
+    }
+}

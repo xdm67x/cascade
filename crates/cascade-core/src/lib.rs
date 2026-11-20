@@ -1,0 +1,19 @@
+//! Cascade core: domain model, SQLite persistence, DAG engine, git worktrees,
+//! configuration, translations and the agent orchestrator.
+//!
+//! This crate is UI-agnostic (no GPUI dependency) so it can be unit tested and
+//! reused by tools. The GPUI application lives in `cascade-app`.
+
+pub mod agents;
+pub mod config;
+pub mod dag;
+pub mod db;
+pub mod i18n;
+pub mod models;
+pub mod orchestrator;
+pub mod theme;
+pub mod worktrees;
+
+pub use config::{AppConfig, ConfigManager, AppPaths};
+pub use db::Database;
+pub use models::*;

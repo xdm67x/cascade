@@ -1,0 +1,1248 @@
+//! SQLite persistence (rusqlite, WAL).
+//!
+//! The schema is byte-compatible with the NiceGUI/SQLAlchemy version so the
+//! Rust application opens an existing `~/.cascade/cascade.db` (and the Python
+//! app can still read a database created here). Timestamps use SQLAlchemy's
+//! storage format: `YYYY-MM-DD HH:MM:SS.ffffff` in UTC.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::config::{AppConfig, AppPaths, ConfigManager, expand_tilde};
+use crate::dag;
+use crate::i18n::{Language, status_label, t};
+use crate::models::{Edge, LogEntry, LogLevel, Project, Role, Stats, Status, Ticket, TicketRef};
+use crate::worktrees;
+
+pub type Result<T> = std::result::Result<T, DbError>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("database error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("{0}")]
+    Message(String),
+}
+
+impl DbError {
+    pub fn message(text: impl Into<String>) -> DbError {
+        DbError::Message(text.into())
+    }
+}
+
+/// Fields that can be updated on a ticket (`None` means "leave unchanged").
+#[derive(Clone, Debug, Default)]
+pub struct TicketPatch {
+    pub title: Option<String>,
+    pub intent: Option<String>,
+    pub spec: Option<String>,
+    pub status: Option<Status>,
+    pub agent_role: Option<Role>,
+    pub summary: Option<String>,
+    pub changed_files: Option<Vec<String>>,
+    pub position: Option<f64>,
+    pub worktree_path: Option<String>,
+    pub worktree_branch: Option<String>,
+}
+
+pub fn now() -> DateTime<Utc> {
+    Utc::now()
+}
+
+/// SQLAlchemy-compatible timestamp (`2026-11-20 23:01:36.831585`, UTC).
+pub fn format_timestamp(value: DateTime<Utc>) -> String {
+    value.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+}
+
+pub fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for format in ["%Y-%m-%d %H:%M:%S%.6f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
+        if let Ok(parsed) = NaiveDateTime::parse_from_str(trimmed, format) {
+            return Some(Utc.from_utc_datetime(&parsed));
+        }
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|value| value.with_timezone(&Utc))
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS projects (
+    id INTEGER NOT NULL,
+    "key" VARCHAR(12) NOT NULL,
+    name VARCHAR(120) NOT NULL,
+    path TEXT NOT NULL,
+    default_branch VARCHAR(120) NOT NULL,
+    worktree_root TEXT NOT NULL,
+    description TEXT NOT NULL,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    PRIMARY KEY (id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_projects_key ON projects ("key");
+CREATE TABLE IF NOT EXISTS tickets (
+    id INTEGER NOT NULL,
+    project_id INTEGER,
+    code VARCHAR(16) NOT NULL,
+    title VARCHAR(240) NOT NULL,
+    intent TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    status VARCHAR(16) NOT NULL,
+    agent_role VARCHAR(16) NOT NULL,
+    summary TEXT NOT NULL,
+    worktree_path TEXT NOT NULL,
+    worktree_branch VARCHAR(160) NOT NULL,
+    changed_files JSON NOT NULL,
+    position FLOAT NOT NULL,
+    created_at DATETIME NOT NULL,
+    updated_at DATETIME NOT NULL,
+    started_at DATETIME,
+    finished_at DATETIME,
+    PRIMARY KEY (id),
+    FOREIGN KEY(project_id) REFERENCES projects (id) ON DELETE CASCADE
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ix_tickets_code ON tickets (code);
+CREATE INDEX IF NOT EXISTS ix_tickets_project_id ON tickets (project_id);
+CREATE INDEX IF NOT EXISTS ix_tickets_status ON tickets (status);
+CREATE TABLE IF NOT EXISTS dependencies (
+    ticket_id INTEGER NOT NULL,
+    depends_on_id INTEGER NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (ticket_id, depends_on_id),
+    FOREIGN KEY(ticket_id) REFERENCES tickets (id) ON DELETE CASCADE,
+    FOREIGN KEY(depends_on_id) REFERENCES tickets (id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ix_dependencies_depends_on ON dependencies (depends_on_id);
+CREATE TABLE IF NOT EXISTS run_logs (
+    id INTEGER NOT NULL,
+    ticket_id INTEGER NOT NULL,
+    level VARCHAR(16) NOT NULL,
+    message TEXT NOT NULL,
+    run_id VARCHAR(36) NOT NULL,
+    created_at DATETIME NOT NULL,
+    PRIMARY KEY (id),
+    FOREIGN KEY(ticket_id) REFERENCES tickets (id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS ix_run_logs_created_at ON run_logs (created_at);
+CREATE INDEX IF NOT EXISTS ix_run_logs_ticket_id ON run_logs (ticket_id);
+"#;
+
+pub struct Database {
+    conn: Mutex<Connection>,
+    paths: AppPaths,
+    config: Arc<ConfigManager>,
+}
+
+impl Database {
+    /// Open (creating it if needed) and migrate the database.
+    pub fn open(paths: AppPaths, config: Arc<ConfigManager>, seed: bool) -> Result<Arc<Database>> {
+        paths.ensure().ok();
+        if let Some(parent) = paths.database().parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let conn = Connection::open(paths.database())?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        conn.execute_batch(SCHEMA)?;
+
+        let db = Arc::new(Database {
+            conn: Mutex::new(conn),
+            paths,
+            config,
+        });
+        db.migrate_columns()?;
+        db.reset_stale_running()?;
+        db.adopt_orphan_tickets()?;
+        if seed {
+            db.seed_if_empty()?;
+        }
+        Ok(db)
+    }
+
+    /// In-memory database for tests.
+    pub fn in_memory(seed: bool) -> Result<Arc<Database>> {
+        let dir = std::env::temp_dir().join(format!("cascade-db-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths { home: dir };
+        let config = ConfigManager::in_memory(AppConfig::default());
+        Database::open(paths, config, seed)
+    }
+
+    pub fn paths(&self) -> &AppPaths {
+        &self.paths
+    }
+
+    pub fn config(&self) -> Arc<ConfigManager> {
+        self.config.clone()
+    }
+
+    pub fn language(&self) -> Language {
+        self.config.language()
+    }
+
+    fn with_conn<T>(&self, action: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let guard = self.conn.lock().expect("database lock poisoned");
+        action(&guard)
+    }
+
+    // ------------------------------------------------------------------ //
+    // Schema
+    // ------------------------------------------------------------------ //
+
+    fn migrate_columns(&self) -> Result<()> {
+        self.with_conn(|conn| {
+            let mut columns: Vec<String> = Vec::new();
+            {
+                let mut statement = conn.prepare("PRAGMA table_info(tickets)")?;
+                let rows = statement.query_map([], |row| row.get::<_, String>(1))?;
+                for row in rows {
+                    columns.push(row?);
+                }
+            }
+            if columns.is_empty() {
+                return Ok(());
+            }
+            let additions = [
+                ("project_id", "INTEGER"),
+                ("worktree_path", "TEXT DEFAULT ''"),
+                ("worktree_branch", "TEXT DEFAULT ''"),
+            ];
+            for (name, ddl) in additions {
+                if !columns.iter().any(|column| column == name) {
+                    conn.execute_batch(&format!("ALTER TABLE tickets ADD COLUMN {name} {ddl}"))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// A crash must not leave tickets stuck in `running`.
+    pub fn reset_stale_running(&self) -> Result<usize> {
+        let language = self.language();
+        let message = t(language, "log.stale_running", &[]);
+        let changed = self.with_conn(|conn| {
+            let now = format_timestamp(now());
+            let ids: Vec<i64> = {
+                let mut statement = conn.prepare("SELECT id FROM tickets WHERE status = 'running'")?;
+                let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
+                rows.collect::<rusqlite::Result<Vec<i64>>>()?
+            };
+            for id in &ids {
+                conn.execute(
+                    "UPDATE tickets SET status = 'ready', updated_at = ?1 WHERE id = ?2",
+                    params![now, id],
+                )?;
+                conn.execute(
+                    "INSERT INTO run_logs (ticket_id, level, message, run_id, created_at) VALUES (?1, 'warn', ?2, '', ?3)",
+                    params![id, message, now],
+                )?;
+            }
+            Ok(ids.len())
+        })?;
+        Ok(changed)
+    }
+
+    // ------------------------------------------------------------------ //
+    // Projects
+    // ------------------------------------------------------------------ //
+
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT p.id, p.key, p.name, p.path, p.default_branch, p.worktree_root, p.description,
+                        p.created_at, p.updated_at,
+                        (SELECT COUNT(*) FROM tickets t WHERE t.project_id = p.id)
+                 FROM projects p ORDER BY p.name COLLATE NOCASE",
+            )?;
+            let rows = statement.query_map([], project_from_row)?;
+            let mut projects = Vec::new();
+            for row in rows {
+                projects.push(row?);
+            }
+            Ok(projects)
+        })
+    }
+
+    pub fn get_project(&self, project_id: i64) -> Result<Option<Project>> {
+        self.with_conn(|conn| {
+            let project = conn
+                .query_row(
+                    "SELECT p.id, p.key, p.name, p.path, p.default_branch, p.worktree_root, p.description,
+                            p.created_at, p.updated_at,
+                            (SELECT COUNT(*) FROM tickets t WHERE t.project_id = p.id)
+                     FROM projects p WHERE p.id = ?1",
+                    params![project_id],
+                    project_from_row,
+                )
+                .optional()?;
+            Ok(project)
+        })
+    }
+
+    pub fn active_project(&self) -> Result<Option<Project>> {
+        let projects = self.list_projects()?;
+        let configured = self.config.get().active_project_id;
+        Ok(projects
+            .iter()
+            .find(|project| Some(project.id) == configured)
+            .or_else(|| projects.first())
+            .cloned())
+    }
+
+    pub fn set_active_project(&self, project_id: Option<i64>) -> Result<Option<Project>> {
+        let project = match project_id {
+            Some(id) => self.get_project(id)?,
+            None => None,
+        };
+        self.config.update(|config| config.active_project_id = project.as_ref().map(|p| p.id));
+        Ok(project)
+    }
+
+    fn next_project_key(&self, conn: &Connection, preferred: Option<&str>, name: &str) -> Result<String> {
+        let base: String = preferred
+            .unwrap_or(name)
+            .chars()
+            .filter(|character| character.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_uppercase()
+            .chars()
+            .take(6)
+            .collect();
+        let base = if base.is_empty() { "PROJ".to_string() } else { base };
+        let mut existing: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut statement = conn.prepare("SELECT key FROM projects")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                existing.insert(row?);
+            }
+        }
+        let mut candidate = base.clone();
+        let mut suffix = 2;
+        while existing.contains(&candidate) {
+            let prefix: String = base.chars().take(5).collect();
+            candidate = format!("{prefix}{suffix}");
+            suffix += 1;
+        }
+        Ok(candidate)
+    }
+
+    pub fn create_project(
+        &self,
+        name: &str,
+        path: &str,
+        key: Option<&str>,
+        init_git: bool,
+        worktree_root: &str,
+    ) -> Result<Project> {
+        let language = self.language();
+        let root = expand_tilde(path);
+        if !root.exists() {
+            if !init_git {
+                return Err(DbError::message(t(
+                    language,
+                    "error.folder_missing",
+                    &[("path", &root.display().to_string())],
+                )));
+            }
+            std::fs::create_dir_all(&root).map_err(|error| {
+                DbError::message(t(
+                    language,
+                    "error.mkdir",
+                    &[("path", &root.display().to_string()), ("error", &error.to_string())],
+                ))
+            })?;
+        }
+        if !root.is_dir() {
+            return Err(DbError::message(t(
+                language,
+                "error.not_a_folder",
+                &[("path", &root.display().to_string())],
+            )));
+        }
+        let root = root.canonicalize().unwrap_or(root);
+
+        if init_git && !worktrees::is_repository(&root) {
+            worktrees::init_repository(&root, language).map_err(|error| DbError::message(error.0))?;
+        }
+        let is_repo = worktrees::is_repository(&root);
+        let default_branch = if is_repo { worktrees::default_branch(&root) } else { String::new() };
+
+        let root_string = root.display().to_string();
+        let project_id = self.with_conn(|conn| {
+            let duplicate: Option<i64> = conn
+                .query_row("SELECT id FROM projects WHERE path = ?1", params![root_string], |row| row.get(0))
+                .optional()?;
+            if duplicate.is_some() {
+                return Err(DbError::message(t(language, "error.project_duplicate", &[])));
+            }
+            let key = self.next_project_key(conn, key, name)?;
+            let now = format_timestamp(now());
+            conn.execute(
+                "INSERT INTO projects (key, name, path, default_branch, worktree_root, description, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, '', ?6, ?6)",
+                params![key, name.trim(), root_string, default_branch, worktree_root.trim(), now],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })?;
+        let project = self.get_project(project_id)?.expect("project just inserted");
+        self.set_active_project(Some(project.id))?;
+        Ok(project)
+    }
+
+    pub fn delete_project(&self, project_id: i64, remove_worktrees: bool) -> Result<bool> {
+        let Some(project) = self.get_project(project_id)? else {
+            return Ok(false);
+        };
+        let tickets = self.list_tickets(Some(project_id))?;
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+            Ok(())
+        })?;
+        if remove_worktrees {
+            let language = self.language();
+            for ticket in tickets {
+                if !ticket.worktree_path.is_empty() {
+                    let _ = worktrees::remove_worktree(
+                        &project,
+                        Path::new(&ticket.worktree_path),
+                        language,
+                    );
+                }
+            }
+        }
+        if self.config.get().active_project_id == Some(project_id) {
+            let remaining = self.list_projects()?;
+            self.config
+                .update(|config| config.active_project_id = remaining.first().map(|p| p.id));
+        }
+        Ok(true)
+    }
+
+    // ------------------------------------------------------------------ //
+    // Graph
+    // ------------------------------------------------------------------ //
+
+    fn edges_raw(&self, project_id: Option<i64>) -> Result<Vec<Edge>> {
+        self.with_conn(|conn| {
+            let mut edges = Vec::new();
+            match project_id {
+                Some(id) => {
+                    let mut statement = conn.prepare(
+                        "SELECT d.ticket_id, d.depends_on_id FROM dependencies d
+                         JOIN tickets t ON t.id = d.ticket_id WHERE t.project_id = ?1",
+                    )?;
+                    let rows = statement.query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    for row in rows {
+                        edges.push(row?);
+                    }
+                }
+                None => {
+                    let mut statement =
+                        conn.prepare("SELECT ticket_id, depends_on_id FROM dependencies")?;
+                    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    for row in rows {
+                        edges.push(row?);
+                    }
+                }
+            }
+            Ok(edges)
+        })
+    }
+
+    pub fn edges(&self, project_id: Option<i64>) -> Result<Vec<Edge>> {
+        self.edges_raw(project_id)
+    }
+
+    fn refs(&self, conn: &Connection, project_id: Option<i64>) -> Result<HashMap<i64, TicketRef>> {
+        let mut refs = HashMap::new();
+        let mut collect = |statement: &mut rusqlite::Statement| -> Result<()> {
+            let rows = statement.query_map([], |row| {
+                Ok(TicketRef {
+                    id: row.get(0)?,
+                    code: row.get(1)?,
+                    title: row.get(2)?,
+                    status: Status::parse(&row.get::<_, String>(3)?).unwrap_or_default(),
+                })
+            })?;
+            for row in rows {
+                let reference = row?;
+                refs.insert(reference.id, reference);
+            }
+            Ok(())
+        };
+        match project_id {
+            Some(id) => {
+                let mut statement = conn.prepare(
+                    "SELECT id, code, title, status FROM tickets WHERE project_id = ?1",
+                )?;
+                let rows = statement.query_map(params![id], |row| {
+                    Ok(TicketRef {
+                        id: row.get(0)?,
+                        code: row.get(1)?,
+                        title: row.get(2)?,
+                        status: Status::parse(&row.get::<_, String>(3)?).unwrap_or_default(),
+                    })
+                })?;
+                for row in rows {
+                    let reference = row?;
+                    refs.insert(reference.id, reference);
+                }
+            }
+            None => {
+                let mut statement = conn.prepare("SELECT id, code, title, status FROM tickets")?;
+                collect(&mut statement)?;
+            }
+        }
+        Ok(refs)
+    }
+
+    // ------------------------------------------------------------------ //
+    // Tickets
+    // ------------------------------------------------------------------ //
+
+    pub fn list_tickets(&self, project_id: Option<i64>) -> Result<Vec<Ticket>> {
+        let edges = self.edges_raw(project_id)?;
+        let parents = dag::build_parents(&edges);
+        let children = dag::build_children(&edges);
+        self.with_conn(|conn| {
+            let refs = self.refs(conn, project_id)?;
+            let mut tickets = Vec::new();
+            let mut statement = match project_id {
+                Some(_) => conn.prepare(
+                    "SELECT * FROM tickets WHERE project_id = ?1 ORDER BY position, id",
+                )?,
+                None => conn.prepare("SELECT * FROM tickets ORDER BY position, id")?,
+            };
+            let rows = match project_id {
+                Some(id) => statement.query_map(params![id], ticket_from_row)?,
+                None => statement.query_map([], ticket_from_row)?,
+            };
+            for row in rows {
+                let mut ticket = row?;
+                ticket.parents = parents
+                    .get(&ticket.id)
+                    .map(|ids| ids.iter().filter_map(|id| refs.get(id).cloned()).collect())
+                    .unwrap_or_default();
+                ticket.children = children
+                    .get(&ticket.id)
+                    .map(|ids| ids.iter().filter_map(|id| refs.get(id).cloned()).collect())
+                    .unwrap_or_default();
+                tickets.push(ticket);
+            }
+            Ok(tickets)
+        })
+    }
+
+    pub fn get_ticket(&self, ticket_id: i64) -> Result<Option<Ticket>> {
+        let project_id = self.with_conn(|conn| {
+            let value: Option<Option<i64>> = conn
+                .query_row("SELECT project_id FROM tickets WHERE id = ?1", params![ticket_id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            Ok(value.flatten())
+        })?;
+        let Some(project_id) = project_id else {
+            return Ok(None);
+        };
+        let edges = self.edges_raw(Some(project_id))?;
+        let parents = dag::build_parents(&edges);
+        let children = dag::build_children(&edges);
+        self.with_conn(|conn| {
+            let refs = self.refs(conn, Some(project_id))?;
+            let ticket = conn
+                .query_row("SELECT * FROM tickets WHERE id = ?1", params![ticket_id], ticket_from_row)
+                .optional()?;
+            Ok(ticket.map(|mut ticket| {
+                ticket.parents = parents
+                    .get(&ticket.id)
+                    .map(|ids| ids.iter().filter_map(|id| refs.get(id).cloned()).collect())
+                    .unwrap_or_default();
+                ticket.children = children
+                    .get(&ticket.id)
+                    .map(|ids| ids.iter().filter_map(|id| refs.get(id).cloned()).collect())
+                    .unwrap_or_default();
+                ticket
+            }))
+        })
+    }
+
+    fn next_code(&self, conn: &Connection, project: &Project) -> Result<String> {
+        let mut existing: BTreeSet<String> = BTreeSet::new();
+        {
+            let mut statement = conn.prepare("SELECT code FROM tickets")?;
+            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                existing.insert(row?);
+            }
+        }
+        let used: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM tickets WHERE project_id = ?1",
+            params![project.id],
+            |row| row.get(0),
+        )?;
+        let mut index = used + 1;
+        while existing.contains(&format!("{}-{}", project.key, index)) {
+            index += 1;
+        }
+        Ok(format!("{}-{}", project.key, index))
+    }
+
+    pub fn create_ticket(
+        &self,
+        project_id: Option<i64>,
+        title: &str,
+        intent: &str,
+        role: Role,
+        status: Status,
+        spec: &str,
+    ) -> Result<Ticket> {
+        let language = self.language();
+        let Some(project_id) = project_id.or(self.config.get().active_project_id) else {
+            return Err(DbError::message(t(language, "error.no_active_project", &[])));
+        };
+        let Some(project) = self.get_project(project_id)? else {
+            return Err(DbError::message(t(language, "error.project_missing", &[])));
+        };
+        let title = title.trim();
+        let ticket_id = self.with_conn(|conn| {
+            let code = self.next_code(conn, &project)?;
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM tickets WHERE status = ?1 AND project_id = ?2",
+                params![status.as_str(), project.id],
+                |row| row.get(0),
+            )?;
+            let now = format_timestamp(now());
+            conn.execute(
+                "INSERT INTO tickets (project_id, code, title, intent, spec, status, agent_role, summary,
+                    worktree_path, worktree_branch, changed_files, position, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', '', '', '[]', ?8, ?9, ?9)",
+                params![
+                    project.id,
+                    code,
+                    title,
+                    intent,
+                    spec,
+                    status.as_str(),
+                    role.as_str(),
+                    (count as f64) * 1000.0,
+                    now
+                ],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })?;
+        self.add_log(
+            ticket_id,
+            LogLevel::Info,
+            &t(
+                language,
+                "log.ticket_created",
+                &[("status", &status_label(language, status.as_str()))],
+            ),
+            "",
+        )?;
+        Ok(self
+            .get_ticket(ticket_id)?
+            .expect("ticket just inserted"))
+    }
+
+    pub fn update_ticket(&self, ticket_id: i64, patch: &TicketPatch) -> Result<Option<Ticket>> {
+        self.with_conn(|conn| {
+            let mut assignments: Vec<String> = Vec::new();
+            let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
+            macro_rules! push {
+                ($field:expr, $column:expr) => {
+                    if let Some(value) = $field {
+                        assignments.push(format!("{} = ?", $column));
+                        values.push(Box::new(value));
+                    }
+                };
+            }
+            push!(patch.title.clone(), "title");
+            push!(patch.intent.clone(), "intent");
+            push!(patch.spec.clone(), "spec");
+            push!(patch.summary.clone(), "summary");
+            push!(patch.worktree_path.clone(), "worktree_path");
+            push!(patch.worktree_branch.clone(), "worktree_branch");
+            if let Some(status) = patch.status {
+                assignments.push("status = ?".to_string());
+                values.push(Box::new(status.as_str().to_string()));
+            }
+            if let Some(role) = patch.agent_role {
+                assignments.push("agent_role = ?".to_string());
+                values.push(Box::new(role.as_str().to_string()));
+            }
+            if let Some(files) = &patch.changed_files {
+                assignments.push("changed_files = ?".to_string());
+                values.push(Box::new(serde_json::to_string(files).unwrap_or_else(|_| "[]".into())));
+            }
+            if let Some(position) = patch.position {
+                assignments.push("position = ?".to_string());
+                values.push(Box::new(position));
+            }
+            assignments.push("updated_at = ?".to_string());
+            values.push(Box::new(format_timestamp(now())));
+            values.push(Box::new(ticket_id));
+
+            let sql = format!("UPDATE tickets SET {} WHERE id = ?", assignments.join(", "));
+            let params: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
+            conn.execute(&sql, params.as_slice())?;
+            Ok(())
+        })?;
+        self.get_ticket(ticket_id)
+    }
+
+    pub fn set_status(&self, ticket_id: i64, status: Status) -> Result<Option<Ticket>> {
+        self.with_conn(|conn| {
+            let now = format_timestamp(now());
+            match status {
+                Status::Running => {
+                    conn.execute(
+                        "UPDATE tickets SET status = ?1, updated_at = ?2,
+                            started_at = COALESCE(started_at, ?2) WHERE id = ?3",
+                        params![status.as_str(), now, ticket_id],
+                    )?;
+                }
+                Status::Done => {
+                    conn.execute(
+                        "UPDATE tickets SET status = ?1, updated_at = ?2, finished_at = ?2 WHERE id = ?3",
+                        params![status.as_str(), now, ticket_id],
+                    )?;
+                }
+                _ => {
+                    conn.execute(
+                        "UPDATE tickets SET status = ?1, updated_at = ?2 WHERE id = ?3",
+                        params![status.as_str(), now, ticket_id],
+                    )?;
+                }
+            }
+            Ok(())
+        })?;
+        self.get_ticket(ticket_id)
+    }
+
+    pub fn delete_ticket(&self, ticket_id: i64) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM dependencies WHERE ticket_id = ?1 OR depends_on_id = ?1",
+                params![ticket_id],
+            )?;
+            conn.execute("DELETE FROM run_logs WHERE ticket_id = ?1", params![ticket_id])?;
+            conn.execute("DELETE FROM tickets WHERE id = ?1", params![ticket_id])?;
+            Ok(())
+        })
+    }
+
+    // ------------------------------------------------------------------ //
+    // Dependencies
+    // ------------------------------------------------------------------ //
+
+    /// Replace the parents of `ticket_id`; refuses cycles and cross-project links.
+    /// Returns the message to display (success or refusal reason).
+    pub fn set_dependencies(&self, ticket_id: i64, parent_ids: &[i64]) -> Result<(bool, String)> {
+        let language = self.language();
+        let wanted: BTreeSet<i64> = parent_ids
+            .iter()
+            .copied()
+            .filter(|parent| *parent != ticket_id)
+            .collect();
+        let Some(ticket) = self.get_ticket(ticket_id)? else {
+            return Ok((false, t(language, "error.ticket_missing", &[])));
+        };
+        if !wanted.is_empty() {
+            for parent in &wanted {
+                match self.get_ticket(*parent)? {
+                    None => {
+                        return Ok((
+                            false,
+                            t(language, "error.dep_missing", &[("ids", &parent.to_string())]),
+                        ));
+                    }
+                    Some(found) if found.project_id != ticket.project_id => {
+                        return Ok((false, t(language, "error.dep_cross_project", &[])));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+
+        let edges = self.edges_raw(ticket.project_id)?;
+        let current: BTreeSet<i64> = edges
+            .iter()
+            .filter(|(child, _)| *child == ticket_id)
+            .map(|(_, parent)| *parent)
+            .collect();
+        if current == wanted {
+            return Ok((true, t(language, "error.deps_unchanged", &[])));
+        }
+        let mut candidates: Vec<Edge> = edges
+            .iter()
+            .copied()
+            .filter(|(child, _)| *child != ticket_id)
+            .collect();
+        candidates.extend(wanted.iter().map(|parent| (ticket_id, *parent)));
+        let ids: Vec<i64> = self
+            .list_tickets(ticket.project_id)?
+            .iter()
+            .map(|ticket| ticket.id)
+            .collect();
+        if let Some(cycle) = dag::detect_cycle(&ids, &candidates) {
+            let path = cycle
+                .iter()
+                .map(|node| node.to_string())
+                .collect::<Vec<_>>()
+                .join(" → ");
+            return Ok((false, t(language, "error.cycle", &[("path", &path)])));
+        }
+
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM dependencies WHERE ticket_id = ?1", params![ticket_id])?;
+            let now = format_timestamp(now());
+            for parent in &wanted {
+                conn.execute(
+                    "INSERT INTO dependencies (ticket_id, depends_on_id, created_at) VALUES (?1, ?2, ?3)",
+                    params![ticket_id, parent, now],
+                )?;
+            }
+            conn.execute(
+                "UPDATE tickets SET updated_at = ?1 WHERE id = ?2",
+                params![now, ticket_id],
+            )?;
+            Ok(())
+        })?;
+
+        if wanted.is_empty() {
+            self.add_log(ticket_id, LogLevel::Info, &t(language, "log.deps_cleared", &[]), "")?;
+        } else {
+            let ids = wanted
+                .iter()
+                .map(|parent| parent.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            self.add_log(
+                ticket_id,
+                LogLevel::Info,
+                &t(language, "log.deps_updated", &[("ids", &ids)]),
+                "",
+            )?;
+        }
+        Ok((true, t(language, "log.deps_saved", &[])))
+    }
+
+    // ------------------------------------------------------------------ //
+    // Logs
+    // ------------------------------------------------------------------ //
+
+    pub fn add_log(&self, ticket_id: i64, level: LogLevel, message: &str, run_id: &str) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO run_logs (ticket_id, level, message, run_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![ticket_id, level.as_str(), message, run_id, format_timestamp(now())],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn logs(&self, ticket_id: i64, after_id: i64, limit: usize) -> Result<Vec<LogEntry>> {
+        self.with_conn(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT id, ticket_id, level, message, run_id, created_at FROM run_logs
+                 WHERE ticket_id = ?1 AND id > ?2 ORDER BY id LIMIT ?3",
+            )?;
+            let rows = statement.query_map(params![ticket_id, after_id, limit as i64], |row| {
+                Ok(LogEntry {
+                    id: row.get(0)?,
+                    ticket_id: row.get(1)?,
+                    level: LogLevel::parse(&row.get::<_, String>(2)?),
+                    message: row.get(3)?,
+                    run_id: row.get(4)?,
+                    created_at: parse_timestamp(&row.get::<_, String>(5)?).unwrap_or_else(now),
+                })
+            })?;
+            let mut entries = Vec::new();
+            for row in rows {
+                entries.push(row?);
+            }
+            Ok(entries)
+        })
+    }
+
+    pub fn clear_logs(&self, ticket_id: i64) -> Result<()> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM run_logs WHERE ticket_id = ?1", params![ticket_id])?;
+            Ok(())
+        })
+    }
+
+    // ------------------------------------------------------------------ //
+    // Polling
+    // ------------------------------------------------------------------ //
+
+    /// Cheap fingerprint used by the UI poller to detect changes.
+    pub fn signature(&self, project_id: Option<i64>) -> Result<String> {
+        self.with_conn(|conn| {
+            let (ticket_count, ticket_updated, spec_length, log_max, log_count, dep_count) =
+                match project_id {
+                    Some(id) => {
+                        let (count, updated, length): (i64, Option<String>, i64) = conn.query_row(
+                            "SELECT COUNT(*), MAX(updated_at), COALESCE(SUM(LENGTH(spec)), 0)
+                             FROM tickets WHERE project_id = ?1",
+                            params![id],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )?;
+                        let (log_max, log_count): (i64, i64) = conn.query_row(
+                            "SELECT COALESCE(MAX(l.id), 0), COUNT(l.id) FROM run_logs l
+                             JOIN tickets t ON t.id = l.ticket_id WHERE t.project_id = ?1",
+                            params![id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?;
+                        let dep_count: i64 = conn.query_row(
+                            "SELECT COUNT(d.ticket_id) FROM dependencies d
+                             JOIN tickets t ON t.id = d.ticket_id WHERE t.project_id = ?1",
+                            params![id],
+                            |row| row.get(0),
+                        )?;
+                        (count, updated, length, log_max, log_count, dep_count)
+                    }
+                    None => {
+                        let (count, updated, length): (i64, Option<String>, i64) = conn.query_row(
+                            "SELECT COUNT(*), MAX(updated_at), COALESCE(SUM(LENGTH(spec)), 0) FROM tickets",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        )?;
+                        let (log_max, log_count): (i64, i64) = conn.query_row(
+                            "SELECT COALESCE(MAX(id), 0), COUNT(id) FROM run_logs",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?;
+                        let dep_count: i64 =
+                            conn.query_row("SELECT COUNT(ticket_id) FROM dependencies", [], |row| row.get(0))?;
+                        (count, updated, length, log_max, log_count, dep_count)
+                    }
+                };
+            let (project_count, project_updated): (i64, Option<String>) = conn.query_row(
+                "SELECT COUNT(*), MAX(updated_at) FROM projects",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            Ok(format!(
+                "{ticket_count}|{}|{spec_length}|{log_max}|{log_count}|{dep_count}|{project_count}|{}",
+                ticket_updated.unwrap_or_default(),
+                project_updated.unwrap_or_default()
+            ))
+        })
+    }
+
+    pub fn stats(&self, project_id: Option<i64>) -> Result<Stats> {
+        self.with_conn(|conn| {
+            let mut stats = Stats::default();
+            let mut statement = conn.prepare(
+                "SELECT status, COUNT(*) FROM tickets
+                 WHERE (?1 IS NULL OR project_id = ?1) GROUP BY status",
+            )?;
+            let rows = statement.query_map(params![project_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (status, count) = row?;
+                if let Some(status) = Status::parse(&status) {
+                    for _ in 0..count {
+                        stats.add(status);
+                    }
+                }
+            }
+            Ok(stats)
+        })
+    }
+
+    // ------------------------------------------------------------------ //
+    // Legacy adoption & demo bootstrap
+    // ------------------------------------------------------------------ //
+
+    fn adopt_orphan_tickets(&self) -> Result<()> {
+        let orphans: i64 = self.with_conn(|conn| {
+            Ok(conn.query_row(
+                "SELECT COUNT(*) FROM tickets WHERE project_id IS NULL",
+                [],
+                |row| row.get(0),
+            )?)
+        })?;
+        if orphans == 0 {
+            return Ok(());
+        }
+        let language = self.language();
+        let projects = self.list_projects()?;
+        let project = match projects.first() {
+            Some(project) => project.clone(),
+            None => {
+                let mut workspace = self.config.get().workspace();
+                if !workspace.is_dir() {
+                    workspace = self.paths.home.join("workspace");
+                }
+                let name = workspace
+                    .file_name()
+                    .map(|value| value.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| t(language, "error.imported_project", &[]));
+                match self.create_project(&name, &workspace.display().to_string(), None, false, "") {
+                    Ok(project) => project,
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE tickets SET project_id = ?1 WHERE project_id IS NULL",
+                params![project.id],
+            )?;
+            Ok(())
+        })?;
+        self.set_active_project(Some(project.id))?;
+        Ok(())
+    }
+
+    fn seed_if_empty(&self) -> Result<()> {
+        let count: i64 = self.with_conn(|conn| {
+            Ok(conn.query_row("SELECT COUNT(*) FROM tickets", [], |row| row.get(0))?)
+        })?;
+        if count > 0 {
+            return Ok(());
+        }
+        let language = self.language();
+        let projects = self.list_projects()?;
+        let project = match projects.first() {
+            Some(project) => project.clone(),
+            None => {
+                let demo = self.paths.demo_project();
+                std::fs::create_dir_all(&demo).ok();
+                let readme = demo.join("README.md");
+                if !readme.exists() {
+                    let _ = std::fs::write(readme, t(language, "demo.readme", &[]));
+                }
+                match self.create_project(
+                    &t(language, "error.demo_project", &[]),
+                    &demo.display().to_string(),
+                    Some("DEMO"),
+                    true,
+                    "",
+                ) {
+                    Ok(project) => project,
+                    Err(_) => return Ok(()),
+                }
+            }
+        };
+        self.set_active_project(Some(project.id))?;
+
+        let cache = self.create_ticket(
+            Some(project.id),
+            &t(language, "demo.cache_title", &[]),
+            &t(language, "demo.cache_intent", &[]),
+            Role::Coder,
+            Status::Ready,
+            "",
+        )?;
+        let tests = self.create_ticket(
+            Some(project.id),
+            &t(language, "demo.tests_title", &[]),
+            &t(language, "demo.tests_intent", &[]),
+            Role::Coder,
+            Status::Ready,
+            "",
+        )?;
+        let docs = self.create_ticket(
+            Some(project.id),
+            &t(language, "demo.docs_title", &[]),
+            &t(language, "demo.docs_intent", &[]),
+            Role::Architect,
+            Status::Backlog,
+            "",
+        )?;
+        let metrics = self.create_ticket(
+            Some(project.id),
+            &t(language, "demo.metrics_title", &[]),
+            &t(language, "demo.metrics_intent", &[]),
+            Role::Architect,
+            Status::Ready,
+            "",
+        )?;
+        let _ = self.set_dependencies(tests.id, &[cache.id]);
+        let _ = self.set_dependencies(docs.id, &[cache.id, tests.id]);
+        let ready = t(language, "log.demo_ready", &[]);
+        let _ = self.add_log(cache.id, LogLevel::Info, &ready, "");
+        let _ = self.add_log(metrics.id, LogLevel::Info, &ready, "");
+        Ok(())
+    }
+}
+
+fn project_from_row(row: &rusqlite::Row) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: row.get(0)?,
+        key: row.get(1)?,
+        name: row.get(2)?,
+        path: row.get(3)?,
+        default_branch: row.get(4)?,
+        worktree_root: row.get(5)?,
+        description: row.get(6)?,
+        created_at: parse_timestamp(&row.get::<_, String>(7)?).unwrap_or_else(now),
+        updated_at: parse_timestamp(&row.get::<_, String>(8)?).unwrap_or_else(now),
+        ticket_count: row.get(9)?,
+    })
+}
+
+fn ticket_from_row(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
+    let changed_files: String = row.get("changed_files")?;
+    Ok(Ticket {
+        id: row.get("id")?,
+        project_id: row.get("project_id")?,
+        code: row.get("code")?,
+        title: row.get("title")?,
+        intent: row.get("intent")?,
+        spec: row.get("spec")?,
+        status: Status::parse(&row.get::<_, String>("status")?).unwrap_or_default(),
+        agent_role: Role::parse(&row.get::<_, String>("agent_role")?).unwrap_or_default(),
+        summary: row.get("summary")?,
+        worktree_path: row.get("worktree_path")?,
+        worktree_branch: row.get("worktree_branch")?,
+        changed_files: serde_json::from_str(&changed_files).unwrap_or_default(),
+        position: row.get("position")?,
+        created_at: parse_timestamp(&row.get::<_, String>("created_at")?).unwrap_or_else(now),
+        updated_at: parse_timestamp(&row.get::<_, String>("updated_at")?).unwrap_or_else(now),
+        started_at: row
+            .get::<_, Option<String>>("started_at")?
+            .and_then(|value| parse_timestamp(&value)),
+        finished_at: row
+            .get::<_, Option<String>>("finished_at")?
+            .and_then(|value| parse_timestamp(&value)),
+        parents: Vec::new(),
+        children: Vec::new(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn database() -> Arc<Database> {
+        let dir = std::env::temp_dir().join(format!("cascade-test-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths { home: dir };
+        let config = ConfigManager::in_memory(AppConfig {
+            language: Language::En,
+            ..AppConfig::default()
+        });
+        Database::open(paths, config, false).unwrap()
+    }
+
+    #[test]
+    fn timestamps_round_trip_in_sqlalchemy_format() {
+        let value = Utc.with_ymd_and_hms(2026, 11, 20, 23, 1, 36).unwrap()
+            + chrono::Duration::microseconds(831_585);
+        let text = format_timestamp(value);
+        assert_eq!(text, "2026-11-20 23:01:36.831585");
+        assert_eq!(parse_timestamp(&text), Some(value));
+    }
+
+    #[test]
+    fn creates_a_project_and_tickets() {
+        let dir = std::env::temp_dir().join(format!("cascade-proj-{}", uuid::Uuid::new_v4()));
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let db = database();
+        let project = db
+            .create_project("Cascade API", &repo.display().to_string(), Some("API"), true, "")
+            .unwrap();
+        assert_eq!(project.key, "API");
+        assert!(!project.default_branch.is_empty());
+
+        let first = db
+            .create_ticket(Some(project.id), "First", "intent", Role::Coder, Status::Backlog, "")
+            .unwrap();
+        let second = db
+            .create_ticket(Some(project.id), "Second", "", Role::Architect, Status::Ready, "")
+            .unwrap();
+        assert_eq!(first.code, "API-1");
+        assert_eq!(second.code, "API-2");
+
+        let (ok, _) = db.set_dependencies(second.id, &[first.id]).unwrap();
+        assert!(ok);
+        let refreshed = db.get_ticket(second.id).unwrap().unwrap();
+        assert_eq!(refreshed.parents.len(), 1);
+        assert!(refreshed.blocked());
+
+        let tickets = db.list_tickets(Some(project.id)).unwrap();
+        assert_eq!(tickets.len(), 2);
+        assert_eq!(db.stats(Some(project.id)).unwrap().total(), 2);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn refuses_cycles_and_cross_project_links() {
+        let dir = std::env::temp_dir().join(format!("cascade-cycle-{}", uuid::Uuid::new_v4()));
+        let db = database();
+        let project = db
+            .create_project("P", &dir.join("a").display().to_string(), Some("P"), true, "")
+            .unwrap();
+        let other = db
+            .create_project("O", &dir.join("b").display().to_string(), Some("O"), true, "")
+            .unwrap();
+        let a = db
+            .create_ticket(Some(project.id), "A", "", Role::Coder, Status::Backlog, "")
+            .unwrap();
+        let b = db
+            .create_ticket(Some(project.id), "B", "", Role::Coder, Status::Backlog, "")
+            .unwrap();
+        let foreign = db
+            .create_ticket(Some(other.id), "X", "", Role::Coder, Status::Backlog, "")
+            .unwrap();
+
+        assert!(db.set_dependencies(b.id, &[a.id]).unwrap().0);
+        let (ok, message) = db.set_dependencies(a.id, &[b.id]).unwrap();
+        assert!(!ok);
+        assert!(!message.is_empty());
+
+        let (ok, _) = db.set_dependencies(a.id, &[foreign.id]).unwrap();
+        assert!(!ok, "cross-project dependencies must be refused");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_running_tickets_are_reset() {
+        let db = database();
+        let dir = std::env::temp_dir().join(format!("cascade-stale-{}", uuid::Uuid::new_v4()));
+        let project = db
+            .create_project("P", &dir.display().to_string(), Some("P"), true, "")
+            .unwrap();
+        let ticket = db
+            .create_ticket(Some(project.id), "T", "", Role::Coder, Status::Ready, "")
+            .unwrap();
+        db.set_status(ticket.id, Status::Running).unwrap();
+        assert_eq!(db.reset_stale_running().unwrap(), 1);
+        assert_eq!(
+            db.get_ticket(ticket.id).unwrap().unwrap().status,
+            Status::Ready
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn seeds_a_demo_board_once() {
+        let dir = std::env::temp_dir().join(format!("cascade-seed-{}", uuid::Uuid::new_v4()));
+        let paths = AppPaths { home: dir.clone() };
+        let config = ConfigManager::in_memory(AppConfig::default());
+        let db = Database::open(paths, config, true).unwrap();
+        let projects = db.list_projects().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].key, "DEMO");
+        let tickets = db.list_tickets(Some(projects[0].id)).unwrap();
+        assert_eq!(tickets.len(), 4);
+        assert_eq!(db.stats(Some(projects[0].id)).unwrap().total(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
