@@ -5,7 +5,8 @@ from __future__ import annotations
 from nicegui import ui
 
 from core import dag_engine
-from core.models import STATUS_META, TicketDTO
+from core.models import STATUS_META, STATUSES, TicketDTO
+from i18n import status_label, t
 
 from . import theme
 from .state import AppState
@@ -176,16 +177,16 @@ ZOOM_SCRIPT = """
 
 def _zoom_controls() -> None:
     with ui.element("div").classes("zoom-toolbar"):
-        theme.icon_button("remove", tooltip="Dézoomer", color=theme.MUTED).on(
+        theme.icon_button("remove", tooltip=t("dag.zoom_out"), color=theme.MUTED).on(
             "click", lambda: ui.run_javascript("window.cascadeZoomBy && window.cascadeZoomBy(0.85)")
         )
         ui.label("100%").classes("zoom-value mono").style(
             f"font-size:10.8px;color:{theme.MUTED};min-width:38px;text-align:center;user-select:none"
         )
-        theme.icon_button("add", tooltip="Zoomer", color=theme.MUTED).on(
+        theme.icon_button("add", tooltip=t("dag.zoom_in"), color=theme.MUTED).on(
             "click", lambda: ui.run_javascript("window.cascadeZoomBy && window.cascadeZoomBy(1.18)")
         )
-        theme.icon_button("fit_screen", tooltip="Ajuster à la vue (double-clic)", color=theme.MUTED).on(
+        theme.icon_button("fit_screen", tooltip=t("dag.fit"), color=theme.MUTED).on(
             "click", lambda: ui.run_javascript("window.cascadeZoomFit && window.cascadeZoomFit()")
         )
 
@@ -196,16 +197,17 @@ def render(state: AppState) -> None:
     with ui.element("div").classes("dag-wrap"):
         with ui.row().classes("w-full items-start justify-between").style("gap:16px;margin-bottom:14px"):
             with ui.column().style("gap:3px"):
-                ui.label("Graphe de dépendances").style("font-size:16px;font-weight:650;letter-spacing:-.01em")
-                ui.label(
-                    "Ordre d'exécution du flot — les nœuds à double contour sont des goulots "
-                    "(2+ tickets en aval). Molette pour zoomer, glisser pour déplacer."
-                ).style(f"font-size:12.2px;color:{theme.MUTED};max-width:700px")
+                ui.label(t("dag.title")).style(
+                    "font-size:16px;font-weight:650;letter-spacing:-.01em"
+                )
+                ui.label(t("dag.subtitle")).style(
+                    f"font-size:12.2px;color:{theme.MUTED};max-width:700px"
+                )
             with ui.row().classes("items-center gap-2"):
-                theme.stat_chip(str(len(tickets)), "tickets")
-                theme.stat_chip(str(state.stats.get("done", 0)), "terminés", theme.SUCCESS)
-                theme.stat_chip(str(state.stats.get("running", 0)), "en cours", theme.WARNING)
-                theme.icon_button("refresh", tooltip="Rafraîchir le graphe", color=theme.MUTED).on(
+                theme.stat_chip(str(len(tickets)), t("dag.tickets"))
+                theme.stat_chip(str(state.stats.get("done", 0)), t("dag.done"), theme.SUCCESS)
+                theme.stat_chip(str(state.stats.get("running", 0)), t("dag.running"), theme.WARNING)
+                theme.icon_button("refresh", tooltip=t("dag.refresh"), color=theme.MUTED).on(
                     "click", state.refresh_views
                 )
 
@@ -217,7 +219,7 @@ def render(state: AppState) -> None:
             ):
                 with ui.row().classes("items-center gap-2"):
                     ui.icon("error").style(f"color:{theme.DANGER};font-size:18px")
-                    ui.label("Cycle détecté dans les dépendances — le flot ne peut pas démarrer.").style(
+                    ui.label(t("dag.cycle_title")).style(
                         "color:#FCA5A5;font-size:12.5px;font-weight:550"
                     )
                 ui.label(" → ".join(str(node) for node in cycle)).style(
@@ -228,8 +230,8 @@ def render(state: AppState) -> None:
             with ui.element("div").classes("dag-canvas"):  # noqa: SIM117
                 with ui.element("div").classes("empty-state"):
                     ui.icon("account_tree").style(f"font-size:30px;color:{theme.FAINT}")
-                    ui.label("Aucune dépendance à visualiser").style("font-size:14px;font-weight:550")
-                    ui.label("Créez des tickets puis liez-les dans l'inspecteur (onglet Spécification).").style(
+                    ui.label(t("dag.empty_title")).style("font-size:14px;font-weight:550")
+                    ui.label(t("dag.empty_body")).style(
                         f"font-size:12px;color:{theme.MUTED}"
                     )
             return
@@ -240,7 +242,7 @@ def render(state: AppState) -> None:
                 with ui.element("div").classes("mermaid-host"):
                     diagram = dag_engine.mermaid_diagram(tickets, edges)
                     ui.mermaid(diagram, config=MERMAID_CONFIG, on_node_click=lambda e: _on_node(state, e))
-                ui.label("Molette : zoom · glisser : déplacer · double-clic : ajuster").classes("zoom-hint")
+                ui.label(t("dag.zoom_hint")).classes("zoom-hint")
 
         _legend()
         _waves(state)
@@ -259,18 +261,19 @@ def _on_node(state: AppState, event) -> None:
 
 def _legend() -> None:
     with ui.row().classes("items-center gap-4").style("margin:14px 2px 18px;flex-wrap:wrap"):
-        for meta in STATUS_META.values():
+        for status in STATUSES:
+            meta = STATUS_META[status]
             with ui.row().classes("items-center gap-1").style("gap:6px"):
                 ui.element("span").style(
                     f"width:8px;height:8px;border-radius:3px;background:{meta['dot']};opacity:.9"
                 )
-                ui.label(meta["label"]).style(f"font-size:11px;color:{theme.MUTED}")
+                ui.label(status_label(status)).style(f"font-size:11px;color:{theme.MUTED}")
         with ui.row().classes("items-center gap-1").style("gap:6px;margin-left:6px"):
             ui.element("span").style(
                 f"width:16px;height:8px;border-radius:3px;background:transparent;"
                 f"border:2px solid {theme.ACCENT}"
             )
-            ui.label("goulot / cycle").style(f"font-size:11px;color:{theme.MUTED}")
+            ui.label(t("dag.legend_bottleneck")).style(f"font-size:11px;color:{theme.MUTED}")
 
 
 def _waves(state: AppState) -> None:
@@ -280,18 +283,17 @@ def _waves(state: AppState) -> None:
         return
     by_id = {ticket.id: ticket for ticket in state.tickets}
     with ui.column().style("gap:8px;width:100%"):
-        theme.section_label("Vagues d'exécution")
+        theme.section_label(t("dag.waves"))
         for index, wave in enumerate(waves, start=1):
             with ui.row().classes("items-center gap-3").style("width:100%;flex-wrap:nowrap"):
-                ui.label(f"Vague {index}").style(
+                ui.label(t("dag.wave", number=index)).style(
                     f"font-size:11px;color:{theme.FAINT};min-width:58px;font-weight:600"
                 )
                 with ui.row().classes("gap-2").style("flex-wrap:wrap"):
                     for ticket_id in wave:
                         ticket = by_id.get(ticket_id)
-                        if ticket is None:
-                            continue
-                        _wave_ticket(state, ticket)
+                        if ticket is not None:
+                            _wave_ticket(state, ticket)
 
 
 def _wave_ticket(state: AppState, ticket: TicketDTO) -> None:

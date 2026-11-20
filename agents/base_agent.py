@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from pydantic import BaseModel, Field
 
 from config import AppConfig
+from i18n import language_name, t
 
 from .tools import TOOL_SCHEMAS, AgentContext, WorkspaceTools
 
@@ -46,7 +47,7 @@ class BaseAgent:
 
     role: str = "coder"
     label: str = "Agent"
-    system_prompt: str = "Tu es un agent de développement logiciel."
+    system_prompt: str = "You are a software development agent."
     tool_names: tuple[str, ...] = ("list_files", "read_file", "write_file", "run_shell_command")
 
     def __init__(self, config: AppConfig, emit: EmitFn, *, run_id: str = "") -> None:
@@ -56,10 +57,6 @@ class BaseAgent:
         self.context: AgentContext | None = None
         self.tools = WorkspaceTools(config.workspace(), timeout=config.shell_timeout)
 
-    # ------------------------------------------------------------------ #
-    # Entry point
-    # ------------------------------------------------------------------ #
-
     @property
     def dry_run(self) -> bool:
         return self.config.effective_dry_run
@@ -68,15 +65,16 @@ class BaseAgent:
         self.context = context
         self.tools = WorkspaceTools(context.workspace, timeout=self.config.shell_timeout)
         if not context.workspace.exists():
-            await self.emit("error", f"Workspace introuvable : {context.workspace}")
-            return AgentResult(success=False, error="workspace introuvable")
+            await self.emit("error", t("agent.workspace_missing", path=context.workspace))
+            return AgentResult(success=False, error=t("agent.workspace_error"))
         try:
             result = await (self._run_dry(context) if self.dry_run else self._run_llm(context))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - surfaced to the UI
-            await self.emit("error", f"{type(exc).__name__} : {exc}")
-            return AgentResult(success=False, error=f"{type(exc).__name__} : {exc}")
+            message = f"{type(exc).__name__}: {exc}"
+            await self.emit("error", message)
+            return AgentResult(success=False, error=message)
         result.changed_files = sorted({*result.changed_files, *self.tools.changed_files})
         return result
 
@@ -98,7 +96,9 @@ class BaseAgent:
             "drop_params": True,
         }
         if tools:
-            kwargs["tools"] = [schema for schema in TOOL_SCHEMAS if schema["function"]["name"] in self.tool_names]
+            kwargs["tools"] = [
+                schema for schema in TOOL_SCHEMAS if schema["function"]["name"] in self.tool_names
+            ]
             kwargs["tool_choice"] = "auto"
         if self.config.api_key.strip():
             kwargs["api_key"] = self.config.api_key.strip()
@@ -108,21 +108,30 @@ class BaseAgent:
 
     async def _run_llm(self, context: AgentContext) -> AgentResult:
         model = self.config.litellm_model()
-        await self.emit("thinking", f"Connexion au modèle {model}")
+        await self.emit("thinking", t("agent.connect", model=model))
         messages: list[dict] = [
-            {"role": "system", "content": self.system_prompt},
+            {
+                "role": "system",
+                "content": (
+                    f"{self.system_prompt}\n\n"
+                    f"{t('agent.output_language', language=language_name())}"
+                ),
+            },
             {"role": "user", "content": self._initial_prompt(context)},
         ]
         last_text = ""
         for step in range(1, self.config.max_steps + 1):
-            await self.emit("step", f"— Étape {step}/{self.config.max_steps} —")
+            await self.emit("step", t("agent.step", step=step, total=self.config.max_steps))
             response = await self._completion(messages)
             usage = getattr(response, "usage", None)
             if usage is not None:
                 await self.emit(
                     "info",
-                    f"tokens: {getattr(usage, 'prompt_tokens', '?')} in / "
-                    f"{getattr(usage, 'completion_tokens', '?')} out",
+                    t(
+                        "agent.tokens",
+                        input=getattr(usage, "prompt_tokens", "?"),
+                        output=getattr(usage, "completion_tokens", "?"),
+                    ),
                 )
             message = response.choices[0].message
             content = (getattr(message, "content", None) or "").strip()
@@ -131,9 +140,8 @@ class BaseAgent:
                 last_text = content
                 await self.emit("thinking", shorten(content, 1800))
             if not tool_calls:
-                summary = self._extract_summary(content)
-                await self.emit("success", "Réponse finale reçue.")
-                return AgentResult(success=True, summary=summary)
+                await self.emit("success", t("agent.final"))
+                return AgentResult(success=True, summary=self._extract_summary(content))
 
             messages.append(
                 {
@@ -143,7 +151,10 @@ class BaseAgent:
                         {
                             "id": call.id,
                             "type": "function",
-                            "function": {"name": call.function.name, "arguments": call.function.arguments},
+                            "function": {
+                                "name": call.function.name,
+                                "arguments": call.function.arguments,
+                            },
                         }
                         for call in tool_calls
                     ],
@@ -163,11 +174,11 @@ class BaseAgent:
                         "content": shorten(outcome.output, 6000),
                     }
                 )
-        await self.emit("warn", f"Limite de {self.config.max_steps} étapes atteinte.")
+        await self.emit("warn", t("agent.limit", count=self.config.max_steps))
         return AgentResult(
             success=False,
             summary=last_text,
-            error="limite d'étapes atteinte",
+            error=t("agent.limit_error"),
         )
 
     # ------------------------------------------------------------------ #
@@ -180,7 +191,9 @@ class BaseAgent:
     def _extract_summary(self, content: str) -> str:
         if not content:
             return ""
-        match = re.search(r"(?:R[EÉ]SUM[EÉ]|SUMMARY)\s*:?\s*(.+)", content, re.IGNORECASE | re.DOTALL)
+        match = re.search(
+            r"(?:R[EÉ]SUM[EÉ]|SUMMARY)\s*:?\s*(.+)", content, re.IGNORECASE | re.DOTALL
+        )
         return (match.group(1) if match else content).strip()
 
 

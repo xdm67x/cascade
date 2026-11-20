@@ -1,4 +1,4 @@
-"""Top bar: brand, workspace picker, Kanban/DAG switch, flow controls, config modal."""
+"""Top bar: brand, project picker, Kanban/DAG switch, flow controls and dialogs."""
 
 from __future__ import annotations
 
@@ -7,24 +7,17 @@ from pathlib import Path
 
 from nicegui import ui
 
-from config import (
-    DEFAULT_MODELS,
-    PROVIDER_LABELS,
-    AppConfig,
-    config_manager,
-    get_config,
-)
-from core.models import ROLE_META, STATUS_META
+from config import DEFAULT_MODELS, PROVIDER_LABELS, config_manager, get_config
+from core.models import ROLE_META, STATUSES
 from core.orchestrator import orchestrator
+from i18n import LANGUAGES, status_label, t
 
 from . import theme
 from .state import AppState
 
 
 def build(state: AppState) -> None:
-    cfg = get_config()
     with ui.element("div").classes("cascade-header"):
-        # Brand ---------------------------------------------------------
         with ui.element("div").classes("brand"):
             with ui.element("div").classes("brand-mark"):
                 ui.icon("water").style("font-size:17px")
@@ -32,60 +25,73 @@ def build(state: AppState) -> None:
                 ui.label("Cascade").classes("brand-name")
                 ui.label("agentic flow").classes("brand-tag")
 
-        # Workspace -----------------------------------------------------
-        workspace = (
-            ui.input(value=cfg.workspace_path)
+        # Active project + manage button.
+        project_select = (
+            theme.select_field(
+                {project.id: project.label for project in state.projects},
+                value=state.active_project_id,
+                label=t("header.project"),
+            )
             .classes("workspace-field")
-            .props("dense outlined dark")
-            .style("width:290px")
+            .props("options-dense")
+            .style("width:240px")
         )
-        workspace.tooltip("Dossier racine sur lequel travaillent les agents")
-        apply_btn = (
-            theme.button(icon="check")
-            .props("flat dense round size=sm")
-            .style(f"color:{theme.MUTED}")
+        project_select.tooltip(t("header.project_tooltip"))
+        with ui.row().classes("items-center").style("gap:4px;flex:0 0 auto"):
+            project_flag = ui.icon("folder").style(f"font-size:15px;color:{theme.FAINT}")
+        add_project_btn = theme.icon_button(
+            "create_new_folder", tooltip=t("header.manage_projects")
         )
-        apply_btn.tooltip("Valider ce workspace")
-        ws_flag = ui.icon("folder_open").style(f"font-size:15px;color:{theme.FAINT}")
-        state.refs.update(workspace_input=workspace, workspace_flag=ws_flag)
+        state.refs.update(project_select=project_select, project_flag=project_flag)
+
+        async def on_project_change(event) -> None:
+            value = getattr(event, "value", None)
+            if value not in (None, ""):
+                await state.switch_project(int(value))
+
+        project_select.on_value_change(on_project_change)
 
         ui.element("div").style("width:1px;height:26px;background:#222631")
 
-        # View switch ---------------------------------------------------
         with ui.element("div").classes("segmented"):
             kanban_btn = ui.element("button").classes("seg").style("background:transparent")
             with kanban_btn:
-                ui.label("Kanban")
+                ui.label(t("header.kanban"))
             dag_btn = ui.element("button").classes("seg")
             with dag_btn:
-                ui.label("Graphe DAG")
+                ui.label(t("header.dag"))
         state.refs.update(kanban_btn=kanban_btn, dag_btn=dag_btn)
-
         kanban_btn.on("click", lambda: state.set_view("kanban"))
         dag_btn.on("click", lambda: state.set_view("dag"))
 
-        # Spacer --------------------------------------------------------
         ui.element("div").style("flex:1 1 auto")
 
-        # Flow status + actions ----------------------------------------
+        # Flow status pill and controls.
         flow_pill = ui.element("div").classes("flow-pill")
         with flow_pill:
             dot = ui.element("span").classes("pulse-dot")
-            flow_text = ui.label("Inactif")
+            flow_text = ui.label(t("header.idle"))
         state.refs.update(flow_pill=flow_pill, flow_dot=dot, flow_text=flow_text)
 
-        run_btn = theme.button("Lancer le flot", icon="play_arrow").classes("btn-primary").style("height:34px")
-        stop_btn = theme.button("Arrêter", icon="stop").classes("btn-danger").style("height:34px")
+        run_btn = theme.button(t("header.run_flow"), icon="play_arrow").classes("btn-primary").style(
+            "height:34px"
+        )
+        stop_btn = theme.button(t("header.stop"), icon="stop").classes("btn-danger").style(
+            "height:34px"
+        )
         config_btn = theme.button(icon="settings").props("flat dense round").style(
             f"color:{theme.MUTED};border:1px solid {theme.BORDER};border-radius:8px"
         )
-        config_btn.tooltip("Configuration LLM & agents")
-        new_btn = theme.button("Nouveau ticket", icon="add").classes("btn-ghost").style("height:34px")
-
+        config_btn.tooltip(t("header.config_tooltip"))
+        new_btn = theme.button(t("header.new_ticket"), icon="add").classes("btn-ghost").style(
+            "height:34px"
+        )
         state.refs.update(run_btn=run_btn, stop_btn=stop_btn)
 
-        # New ticket dialog --------------------------------------------
         open_new_ticket = _new_ticket_dialog(state)
+        open_new_project = _new_project_dialog(state)
+        state.open_new_ticket = open_new_ticket
+        state.open_new_project = open_new_project
 
         async def do_run() -> None:
             run_btn.props("loading")
@@ -96,48 +102,17 @@ def build(state: AppState) -> None:
                 sync(state)
 
         run_btn.on("click", do_run)
+
         async def do_stop() -> None:
             await state.stop_flow()
 
         stop_btn.on("click", do_stop)
-        config_btn.on("click", lambda: _config_dialog(state, workspace))
+        config_btn.on("click", lambda: _settings_dialog(state))
         new_btn.on("click", lambda: open_new_ticket())
-        state.open_new_ticket = open_new_ticket
+        add_project_btn.on("click", lambda: open_new_project())
 
-        async def apply_workspace() -> None:
-            raw = (workspace.value or "").strip()
-            path = Path(raw).expanduser() if raw else None
-            if path is None or not path.is_dir():
-                theme.notify(f"Dossier introuvable : {raw}", type="negative")
-                _flag(state, valid=False)
-                return
-            config_manager.update(workspace_path=str(path))
-            workspace.value = str(path)
-            _flag(state, valid=True)
-            theme.notify(f"Workspace : {path}", type="positive")
-
-        apply_btn.on("click", apply_workspace)
-        workspace.on("keydown.enter", apply_workspace)
-        workspace.on("blur", lambda: _validate_only(state, workspace))
-
-    _flag(state, valid=Path(cfg.workspace_path).expanduser().is_dir())
     state.header_sync = lambda: sync(state)
     sync(state)
-
-
-def _validate_only(state: AppState, workspace: ui.input) -> None:
-    raw = (workspace.value or "").strip()
-    _flag(state, valid=bool(raw) and Path(raw).expanduser().is_dir(), raw=raw)
-
-
-def _flag(state: AppState, *, valid: bool, raw: str = "") -> None:
-    icon = state.refs.get("workspace_flag")
-    if icon is None:
-        return
-    icon.props(f'name={"error_outline" if not valid else "folder"}')
-    icon.style(
-        "font-size:15px;display:" + ("none" if valid else "block") + ";color:" + (theme.DANGER if not valid else theme.FAINT)
-    )
 
 
 def sync(state: AppState) -> None:
@@ -150,13 +125,11 @@ def sync(state: AppState) -> None:
     stop_btn = state.refs.get("stop_btn")
     if pill is None or text is None:
         return
-    classes = "flow-pill running" if flow.running else "flow-pill"
-    if flow.stopping:
-        classes = "flow-pill running"
-    pill.classes(replace=classes)
-    message = flow.message or ("Flot en cours…" if flow.running else "Inactif")
+
+    pill.classes(replace="flow-pill running" if flow.running or flow.stopping else "flow-pill")
+    message = flow.message or (t("header.flow_running") if flow.running else t("header.idle"))
     if flow.active:
-        message = f"{len(flow.active)} agent(s) actif(s) · {message}"
+        message = t("header.active_agents", count=len(flow.active), message=message)
     text.set_text(message)
     if dot is not None:
         dot.style("display:" + ("block" if flow.running else "none"))
@@ -165,81 +138,167 @@ def sync(state: AppState) -> None:
     if stop_btn is not None:
         stop_btn.style("display:" + ("inline-flex" if flow.running else "none"))
 
-    # View switch highlight
     kanban_btn = state.refs.get("kanban_btn")
     dag_btn = state.refs.get("dag_btn")
     if kanban_btn is not None and dag_btn is not None:
         kanban_btn.classes(replace="seg active" if state.view == "kanban" else "seg")
         dag_btn.classes(replace="seg active" if state.view == "dag" else "seg")
 
+    select = state.refs.get("project_select")
+    if select is not None:
+        options = {project.id: project.label for project in state.projects}
+        if state.refs.get("project_options") != options:
+            select.set_options(options, value=state.active_project_id)
+            state.refs["project_options"] = options
+        elif state.active_project_id != getattr(select, "value", None):
+            select.value = state.active_project_id
+
+    flag = state.refs.get("project_flag")
+    if flag is not None:
+        project = state.project
+        exists = bool(project) and Path(project.path).expanduser().is_dir()
+        flag.props(f'name={"folder" if exists else "folder_off"}')
+        flag.style(f"font-size:15px;color:{theme.FAINT if exists else theme.DANGER}")
+        flag.tooltip(
+            t(
+                "header.project_info",
+                path=project.path,
+                branch=project.default_branch or "—",
+                count=project.ticket_count,
+            )
+            if project
+            else t("header.no_project_hint")
+        )
+
 
 # --------------------------------------------------------------------------- #
-# New ticket
+# Dialogs
 # --------------------------------------------------------------------------- #
+
+
+def _dialog_header(dialog: ui.dialog, title: str, subtitle: str) -> None:
+    with ui.row().classes("items-center justify-between").style(
+        f"padding:18px 20px 14px;border-bottom:1px solid {theme.BORDER};width:100%"
+    ):
+        with ui.column().style("gap:2px"):
+            ui.label(title).style("font-size:15px;font-weight:650")
+            ui.label(subtitle).style(f"font-size:12px;color:{theme.MUTED};max-width:460px")
+        theme.icon_button("close", color=theme.MUTED).on("click", dialog.close)
+
+
+def _dialog_footer(dialog: ui.dialog, submit_label: str, icon: str = "check"):
+    with ui.row().classes("justify-end gap-2").style(
+        f"padding:14px 20px;border-top:1px solid {theme.BORDER};width:100%"
+    ):
+        theme.button(t("common.cancel"), on_click=dialog.close).classes("btn-ghost")
+        return theme.button(submit_label, icon=icon).classes("btn-primary")
+
+
+def _new_project_dialog(state: AppState):
+    with ui.dialog() as dialog, ui.card().style("width:560px;padding:0;overflow:hidden"):
+        with ui.column().style("gap:0;width:100%"):
+            _dialog_header(dialog, t("project.title"), t("project.subtitle"))
+            with ui.column().style("padding:18px 20px;gap:14px;width:100%"):
+                with ui.row().classes("w-full gap-3 flex-nowrap"):
+                    name = theme.text_input(t("project.name"), placeholder=t("project.name_ph"))
+                    name.style("flex:1")
+                    key = theme.text_input(
+                        t("project.key"),
+                        placeholder=t("project.key_ph"),
+                        mono=True,
+                        width="150px",
+                    )
+                    key.props("maxlength=12")
+                path = theme.text_input(
+                    t("project.path"), str(Path.home() / "dev"), mono=True
+                )
+                worktree_root = theme.text_input(
+                    t("project.worktree_root"),
+                    placeholder=t("project.worktree_ph"),
+                    mono=True,
+                )
+                init_git = ui.switch(t("project.init_git"), value=True).props(
+                    "dense color=indigo"
+                )
+                ui.label(t("project.hint")).style(
+                    f"font-size:11px;color:{theme.FAINT};margin-top:-4px"
+                )
+            create_btn = _dialog_footer(dialog, t("project.submit"), "create_new_folder")
+
+        async def create() -> None:
+            if not (name.value or "").strip() or not (path.value or "").strip():
+                theme.notify(t("project.required"), type="warning")
+                return
+            create_btn.props("loading")
+            try:
+                project = await state.create_project(
+                    (name.value or "").strip(),
+                    (path.value or "").strip(),
+                    key=(key.value or "").strip() or None,
+                    init_git=bool(init_git.value),
+                    worktree_root=(worktree_root.value or "").strip(),
+                )
+                if project is None:
+                    return
+                name.value = ""
+                key.value = ""
+                path.value = str(Path.home() / "dev")
+                worktree_root.value = ""
+                init_git.value = True
+                dialog.close()
+                sync(state)
+            finally:
+                create_btn.props(remove="loading")
+
+        create_btn.on("click", create)
+        name.on("keydown.enter", create)
+
+    def open_dialog() -> None:
+        dialog.open()
+
+    return open_dialog
 
 
 def _new_ticket_dialog(state: AppState):
     with ui.dialog() as dialog, ui.card().style("width:560px;padding:0;overflow:hidden"):
         with ui.column().style("gap:0;width:100%"):
-            with ui.row().classes("items-center justify-between").style(
-                f"padding:18px 20px 14px;border-bottom:1px solid {theme.BORDER};width:100%"
-            ):
-                with ui.column().style("gap:2px"):
-                    ui.label("Nouveau ticket").style("font-size:15px;font-weight:650")
-                    ui.label("Décrivez l'intention brute — l'agent Spec la transformera en plan.").style(
-                        f"font-size:12px;color:{theme.MUTED}"
-                    )
-                theme.icon_button("close", color=theme.MUTED).on(
-                    "click", lambda: dialog.close()
-                )
+            _dialog_header(dialog, t("ticket.title"), t("ticket.subtitle"))
             with ui.column().style("padding:18px 20px;gap:14px;width:100%"):
-                title = (
-                    ui.input(placeholder="Ex. Ajouter un cache Redis aux endpoints de lecture")
-                    .props("outlined dense dark label=Titre")
-                    .classes("field-dark w-full")
+                title = theme.text_input(
+                    t("ticket.title_label"),
+                    placeholder=t("ticket.title_ph"),
                 )
-                intent = (
-                    ui.textarea(placeholder="Contexte, contraintes, résultat attendu…")
-                    .props("outlined dense dark label=Intention brute autogrow")
-                    .classes("field-dark w-full")
+                intent = theme.text_area(
+                    t("ticket.intent_label"),
+                    placeholder=t("ticket.intent_ph"),
+                    autogrow=True,
                 )
                 with ui.row().classes("w-full gap-3 flex-nowrap"):
-                    role = (
-                        ui.select(
-                            {key: f"{meta['label']}" for key, meta in ROLE_META.items()},
-                            value="coder",
-                            label="Agent assigné",
-                        )
-                        .props("outlined dense dark")
-                        .classes("field-dark")
-                        .style("flex:1")
+                    role = theme.select_field(
+                        {key: meta["label"] for key, meta in ROLE_META.items()},
+                        value="coder",
+                        label=t("ticket.role_label"),
                     )
-                    status = (
-                        ui.select(
-                            {key: meta["label"] for key, meta in STATUS_META.items()},
-                            value="backlog",
-                            label="Colonne",
-                        )
-                        .props("outlined dense dark")
-                        .classes("field-dark")
-                        .style("flex:1")
+                    role.style("flex:1")
+                    status = theme.select_field(
+                        {key: status_label(key) for key in STATUSES},
+                        value="backlog",
+                        label=t("ticket.column_label"),
                     )
+                    status.style("flex:1")
                 with ui.row().classes("items-center gap-3"):
-                    auto_spec = ui.switch("Générer la spec immédiatement", value=False).props("dense color=indigo")
-                    dry = ui.label("Dry-Run" if get_config().effective_dry_run else get_config().model).style(
+                    auto_spec = ui.switch(t("ticket.auto_spec"), value=False).props(
+                        "dense color=indigo"
+                    )
+                    mode = get_config()
+                    ui.label("Dry-Run" if mode.effective_dry_run else mode.model).style(
                         f"font-size:11px;color:{theme.FAINT};margin-left:auto"
                     )
-                    _ = dry
-
-            with ui.row().classes("justify-end gap-2").style(
-                f"padding:14px 20px;border-top:1px solid {theme.BORDER};width:100%"
-            ):
-                theme.button("Annuler", on_click=dialog.close).classes("btn-ghost")
-                create_btn = theme.button("Créer le ticket", icon="add").classes("btn-primary")
+            create_btn = _dialog_footer(dialog, t("ticket.create"), "add")
 
         async def create() -> None:
             if not (title.value or "").strip():
-                theme.notify("Un titre est requis", type="warning")
+                theme.notify(t("ticket.title_required"), type="warning")
                 return
             create_btn.props("loading")
             try:
@@ -265,137 +324,106 @@ def _new_ticket_dialog(state: AppState):
         create_btn.on("click", create)
         title.on("keydown.enter", create)
 
-    def open_with(target_status: str = "backlog"):
+    def open_with(target_status: str = "backlog") -> None:
         status.value = target_status
         dialog.open()
 
     return open_with
 
 
-# --------------------------------------------------------------------------- #
-# Config
-# --------------------------------------------------------------------------- #
-
-
-def _config_dialog(state: AppState, workspace_input: ui.input) -> None:
+def _settings_dialog(state: AppState) -> None:
     cfg = get_config()
     with ui.dialog() as dialog, ui.card().style("width:600px;padding:0;overflow:hidden"):  # noqa: SIM117
         with ui.column().style("gap:0;width:100%"):
-            with ui.row().classes("items-center justify-between").style(
-                f"padding:18px 20px 14px;border-bottom:1px solid {theme.BORDER};width:100%"
+            _dialog_header(dialog, t("settings.title"), t("settings.subtitle"))
+
+            with ui.column().style(
+                "padding:18px 20px;gap:12px;width:100%;max-height:62vh;overflow-y:auto"
             ):
-                with ui.column().style("gap:2px"):
-                    ui.label("Configuration").style("font-size:15px;font-weight:650")
-                    ui.label("Provider LLM, modèle et politique d'exécution.").style(
-                        f"font-size:12px;color:{theme.MUTED}"
-                    )
-                theme.icon_button("close", color=theme.MUTED).on("click", dialog.close)
+                theme.section_label(t("settings.language"))
+                language = theme.select_field(
+                    LANGUAGES, value=cfg.language, label=t("settings.language")
+                )
+                ui.label(t("settings.language_hint")).style(
+                    f"font-size:11px;color:{theme.FAINT};margin-top:-6px"
+                )
 
-            with ui.column().style("padding:18px 20px;gap:12px;width:100%;max-height:62vh;overflow-y:auto"):
-                theme.section_label("Modèle")
+                theme.separator()
+                theme.section_label(t("settings.model"))
+
                 def on_provider_change(event) -> None:
-                    previous = DEFAULT_MODELS.get(event.value or "", "")
-                    if not (model.value or "").strip() or (model.value or "").strip() in DEFAULT_MODELS.values():
-                        model.value = previous
+                    default = DEFAULT_MODELS.get(event.value or "", "")
+                    current = (model.value or "").strip()
+                    if not current or current in DEFAULT_MODELS.values():
+                        model.value = default
 
                 with ui.row().classes("w-full gap-3 flex-nowrap"):
-                    provider = (
-                        ui.select(
-                            PROVIDER_LABELS,
-                            value=cfg.provider,
-                            label="Provider",
-                            on_change=on_provider_change,
-                        )
-                        .props("outlined dense dark")
-                        .classes("field-dark")
-                        .style("width:190px")
+                    provider = theme.select_field(
+                        PROVIDER_LABELS,
+                        value=cfg.provider,
+                        label=t("settings.provider"),
+                        on_change=on_provider_change,
                     )
-                    model = (
-                        ui.input(value=cfg.model, label="Modèle")
-                        .props("outlined dense dark")
-                        .classes("field-dark mono")
-                        .style("flex:1")
+                    provider.style("width:190px")
+                    model = theme.text_input(
+                        t("settings.model_label"), cfg.model, mono=True
                     )
+                    model.style("flex:1")
 
-                api_key = (
-                    ui.input(
-                        value=cfg.api_key,
-                        label="Clé API",
-                        password=True,
-                        password_toggle_button=True,
-                    )
-                    .props("outlined dense dark")
-                    .classes("field-dark mono w-full")
+                api_key = theme.text_input(
+                    t("settings.api_key"), cfg.api_key, mono=True, password=True
                 )
-                api_base = (
-                    ui.input(
-                        value=cfg.api_base,
-                        label="API base (optionnel — Ollama, proxy, vLLM…)",
-                    )
-                    .props("outlined dense dark")
-                    .classes("field-dark mono w-full")
+                api_base = theme.text_input(
+                    t("settings.api_base"), cfg.api_base, mono=True
                 )
-                ui.label(
-                    "Laissez vide pour Ollama local. Sans clé, Cascade reste en Dry-Run simulé."
-                ).style(f"font-size:11px;color:{theme.FAINT};margin-top:-4px")
+                ui.label(t("settings.api_hint")).style(
+                    f"font-size:11px;color:{theme.FAINT};margin-top:-4px"
+                )
 
                 theme.separator()
-                theme.section_label("Exécution")
+                theme.section_label(t("settings.execution"))
                 with ui.row().classes("w-full gap-3 flex-nowrap"):
-                    parallel = (
-                        ui.number(value=cfg.max_parallel, label="Agents parallèles", min=1, max=10)
-                        .props("outlined dense dark")
-                        .classes("field-dark")
-                        .style("flex:1")
+                    parallel = theme.number_field(
+                        t("settings.parallel"), cfg.max_parallel, minimum=1, maximum=10
                     )
-                    steps = (
-                        ui.number(value=cfg.max_steps, label="Étapes max / agent", min=1, max=60)
-                        .props("outlined dense dark")
-                        .classes("field-dark")
-                        .style("flex:1")
+                    parallel.style("flex:1")
+                    steps = theme.number_field(
+                        t("settings.steps"), cfg.max_steps, minimum=1, maximum=60
                     )
-                    temperature = (
-                        ui.number(value=cfg.temperature, label="Température", min=0, max=2, step=0.1)
-                        .props("outlined dense dark")
-                        .classes("field-dark")
-                        .style("flex:1")
+                    steps.style("flex:1")
+                    temperature = theme.number_field(
+                        t("settings.temperature"), cfg.temperature, minimum=0, maximum=2, step=0.1
                     )
+                    temperature.style("flex:1")
                 with ui.column().style("gap:6px"):
-                    dry = ui.switch("Mode Dry-Run (simulation réaliste, aucun appel LLM)", value=cfg.dry_run).props(
+                    dry = ui.switch(t("settings.dry_run"), value=cfg.dry_run).props(
                         "dense color=indigo"
                     )
-                    auto = ui.switch("Auto-validation (les tickets passent directement en Terminé)", value=cfg.auto_validate).props(
+                    auto = ui.switch(t("settings.auto_validate"), value=cfg.auto_validate).props(
                         "dense color=indigo"
                     )
 
                 theme.separator()
-                theme.section_label("Workspace")
-                workspace = (
-                    ui.input(value=cfg.workspace_path)
-                    .props("outlined dense dark")
-                    .classes("field-dark mono w-full")
+                theme.section_label(t("settings.projects"))
+                ui.label(t("settings.projects_hint")).style(
+                    f"font-size:11.5px;color:{theme.FAINT}"
                 )
 
             with ui.row().classes("justify-between items-center").style(
                 f"padding:14px 20px;border-top:1px solid {theme.BORDER};width:100%"
             ):
-                hint = ui.label("Stocké dans ~/.cascade/config.json").style(
-                    f"font-size:11px;color:{theme.FAINT}"
-                )
-                _ = hint
+                ui.label(t("settings.stored")).style(f"font-size:11px;color:{theme.FAINT}")
                 with ui.row().classes("gap-2"):
-                    theme.button("Annuler", on_click=dialog.close).classes("btn-ghost")
-                    save_btn = theme.button("Enregistrer", icon="save").classes("btn-primary")
+                    theme.button(t("common.cancel"), on_click=dialog.close).classes("btn-ghost")
+                    save_btn = theme.button(t("common.save"), icon="save").classes("btn-primary")
 
                 async def save() -> None:
-                    path = Path((workspace.value or "").strip()).expanduser()
-                    if not path.is_dir():
-                        theme.notify("Le workspace doit être un dossier existant", type="negative")
-                        return
-                    new_cfg = AppConfig(
-                        workspace_path=str(path),
+                    new_language = language.value or cfg.language
+                    config_manager.update(
+                        language=new_language,
                         provider=provider.value or "openrouter",
-                        model=(model.value or "").strip() or DEFAULT_MODELS[provider.value or "openrouter"],
+                        model=(model.value or "").strip()
+                        or DEFAULT_MODELS[provider.value or "openrouter"],
                         api_key=(api_key.value or "").strip(),
                         api_base=(api_base.value or "").strip(),
                         temperature=float(temperature.value or 0.2),
@@ -404,12 +432,12 @@ def _config_dialog(state: AppState, workspace_input: ui.input) -> None:
                         dry_run=bool(dry.value),
                         auto_validate=bool(auto.value),
                     )
-                    config_manager.save(new_cfg)
-                    workspace_input.value = new_cfg.workspace_path
-                    _flag(state, valid=True)
-                    theme.notify("Configuration enregistrée", type="positive")
                     dialog.close()
-                    state.header_sync()
+                    if new_language != cfg.language:
+                        ui.navigate.reload()  # re-render the whole page in the new language
+                    else:
+                        theme.notify(t("settings.saved"), type="positive")
+                        state.header_sync()
 
                 save_btn.on("click", save)
     dialog.open()

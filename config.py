@@ -1,8 +1,11 @@
-"""Persistent application configuration for Cascade.
+"""Persistent application configuration.
 
-Everything the user can tune from the "Config" modal lives here: LLM provider,
-credentials, workspace path, dry-run and auto-validation behaviour.  The config
-is stored as JSON under ``~/.cascade`` (override with ``CASCADE_HOME``) and is
+Settings editable from the Settings dialog live here: language, LLM provider,
+credentials and execution policy. Projects (repositories, worktree roots,
+active selection) live in SQLite; ``workspace_path`` is kept only as a
+migration fallback for single-workspace installations.
+
+The config is a JSON file under ``~/.cascade`` (override with ``CASCADE_HOME``)
 written with ``0600`` permissions because it can hold an API key.
 """
 
@@ -17,6 +20,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 Provider = Literal["openrouter", "openai", "anthropic", "ollama", "custom"]
+Language = Literal["fr", "en"]
 
 APP_HOME = Path(os.environ.get("CASCADE_HOME", Path.home() / ".cascade"))
 CONFIG_PATH = APP_HOME / "config.json"
@@ -27,7 +31,7 @@ PROVIDER_LABELS: dict[str, str] = {
     "openai": "OpenAI",
     "anthropic": "Anthropic",
     "ollama": "Ollama (local)",
-    "custom": "Compatible OpenAI (custom)",
+    "custom": "OpenAI-compatible (custom)",
 }
 
 DEFAULT_MODELS: dict[str, str] = {
@@ -42,7 +46,10 @@ DEFAULT_MODELS: dict[str, str] = {
 class AppConfig(BaseModel):
     """User-editable runtime settings."""
 
+    # Legacy single-workspace path: only used to adopt old installations.
     workspace_path: str = Field(default_factory=lambda: str(Path.home() / "dev"))
+    language: Language = "fr"
+    active_project_id: int | None = None
     provider: Provider = "openrouter"
     model: str = DEFAULT_MODELS["openrouter"]
     api_key: str = ""
@@ -72,9 +79,7 @@ class AppConfig(BaseModel):
 
     def litellm_model(self) -> str:
         """Return a fully qualified litellm model id."""
-        model = self.model.strip()
-        if not model:
-            model = DEFAULT_MODELS[self.provider]
+        model = self.model.strip() or DEFAULT_MODELS[self.provider]
         if "/" in model or self.provider == "custom":
             return model
         prefix = {"openrouter": "openrouter/", "openai": "openai/", "anthropic": "anthropic/"}.get(
@@ -100,8 +105,9 @@ class ConfigManager:
                 return self._config
             if self.path.exists():
                 try:
-                    raw = json.loads(self.path.read_text(encoding="utf-8"))
-                    self._config = AppConfig.model_validate(raw)
+                    self._config = AppConfig.model_validate(
+                        json.loads(self.path.read_text(encoding="utf-8"))
+                    )
                 except (json.JSONDecodeError, ValueError, OSError):
                     self._config = AppConfig()
             else:
@@ -125,8 +131,7 @@ class ConfigManager:
 
     def update(self, **changes: object) -> AppConfig:
         with self._lock:
-            current = self.load()
-            merged = current.model_dump() | changes
+            merged = self.load().model_dump() | changes
             return self.save(AppConfig.model_validate(merged))
 
     def reload(self) -> AppConfig:

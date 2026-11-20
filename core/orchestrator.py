@@ -1,6 +1,6 @@
-"""Cascade flow orchestrator: DAG scheduling, parallel agent runs, live notifications.
+"""Cascade flow orchestrator: DAG scheduling, parallel agent runs, live logs.
 
-All state transitions are persisted in SQLite; the UI polls ``db.signature()`` and
+State transitions are persisted in SQLite; the UI polls ``db.signature()`` and
 ``orchestrator.state`` — no NiceGUI client object is ever touched from here.
 """
 
@@ -10,6 +10,7 @@ import asyncio
 import time
 import uuid
 from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 from agents.base_agent import AgentResult, BaseAgent
@@ -17,10 +18,15 @@ from agents.dev_agent import build_agent
 from agents.spec_agent import SpecAgent
 from agents.tools import AgentContext
 from config import AppConfig, get_config
+from i18n import status_label, t
 
-from . import dag_engine
+from . import dag_engine, worktrees
 from .database import Database, db
-from .models import FlowState, TicketDTO
+from .models import FlowState, ProjectDTO, TicketDTO
+
+
+def _cycle_path(cycle: list[int] | None) -> str:
+    return " → ".join(str(node) for node in (cycle or []))
 
 
 class Orchestrator:
@@ -31,8 +37,8 @@ class Orchestrator:
         self._tasks: dict[int, asyncio.Task] = {}
         self._active: set[int] = set()
         self._stop_event = asyncio.Event()
-        self._run_id: str = ""
-        self._started_at: float = 0.0
+        self._run_id = ""
+        self._started_at = 0.0
         self._lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ #
@@ -56,36 +62,43 @@ class Orchestrator:
     # Flow control
     # ------------------------------------------------------------------ #
 
-    async def start_flow(self) -> tuple[bool, str]:
+    async def start_flow(self, project_id: int | None = None) -> tuple[bool, str]:
         async with self._lock:
             if self._flow_task is not None and not self._flow_task.done():
-                return False, "Le flot est déjà en cours"
-            tickets = await self.db.list_tickets()
+                return False, t("flow.already_running")
+            project = (
+                await self.db.get_project(project_id)
+                if project_id is not None
+                else await self.db.active_project()
+            )
+            if project is None:
+                return False, t("flow.no_project")
+            tickets = await self.db.list_tickets(project.id)
             if not tickets:
-                return False, "Aucun ticket à exécuter"
-            edges = [(edge.ticket_id, edge.depends_on_id) for edge in await self.db.edges()]
+                return False, t("flow.no_tickets")
+            edges = [(edge.ticket_id, edge.depends_on_id) for edge in await self.db.edges(project.id)]
             cycle = dag_engine.detect_cycle([ticket.id for ticket in tickets], edges)
             if cycle:
-                message = "Cycle détecté : " + " → ".join(str(node) for node in cycle)
+                message = t("flow.cycle", path=_cycle_path(cycle))
                 self._state = FlowState(running=False, message=message)
                 return False, message
-            workspace = get_config().workspace()
-            if not workspace.exists():
-                message = f"Workspace introuvable : {workspace}"
+            if not Path(project.path).expanduser().is_dir():
+                message = t("flow.project_missing", path=project.path)
                 self._state = FlowState(running=False, message=message)
                 return False, message
+
             self._stop_event.clear()
             self._run_id = str(uuid.uuid4())
             self._started_at = time.monotonic()
-            self._state = FlowState(running=True, message="Flot en cours…")
-            self._flow_task = asyncio.create_task(self._flow_loop(), name="cascade-flow")
-            return True, "Flot Cascade lancé"
+            self._state = FlowState(running=True, message=t("flow.running_for", key=project.key))
+            self._flow_task = asyncio.create_task(self._flow_loop(project.id), name="cascade-flow")
+            return True, t("flow.launched")
 
     async def stop_flow(self) -> tuple[bool, str]:
         if self._flow_task is None or self._flow_task.done():
-            return False, "Aucun flot en cours"
+            return False, t("flow.none")
         self._state.stopping = True
-        self._set_message("Arrêt demandé…")
+        self._set_message(t("flow.stopping"))
         self._stop_event.set()
         for task in list(self._tasks.values()):
             task.cancel()
@@ -94,86 +107,92 @@ class Orchestrator:
         self._flow_task = None
         self._tasks.clear()
         self._active.clear()
-        self._state = FlowState(running=False, message="Flot arrêté")
-        return True, "Flot arrêté"
+        self._state = FlowState(running=False, message=t("flow.stopped"))
+        return True, t("flow.stopped")
 
     async def run_ticket(self, ticket_id: int, *, force: bool = False) -> tuple[bool, str]:
         ticket = await self.db.get_ticket(ticket_id)
         if ticket is None:
-            return False, "Ticket introuvable"
+            return False, t("flow.ticket_missing")
         if ticket_id in self._tasks:
-            return False, "Ce ticket est déjà en cours"
+            return False, t("flow.ticket_busy")
         if not force and ticket.status not in ("ready", "spec", "backlog"):
-            return False, f"Le ticket est au statut « {ticket.status} »"
-        if not get_config().workspace().exists():
-            return False, "Workspace introuvable — configurez un dossier valide"
+            return False, t("flow.ticket_status", status=status_label(ticket.status))
+        project = await self.db.get_project(ticket.project_id)
+        if project is None:
+            return False, t("flow.ticket_no_project")
+        if not Path(project.path).expanduser().is_dir():
+            return False, t("flow.project_missing", path=project.path)
         self._run_id = self._run_id or str(uuid.uuid4())
-        task = asyncio.create_task(self._execute_ticket(ticket_id, self._run_id), name=f"cascade-ticket-{ticket_id}")
+        self._launch(ticket_id)
+        return True, t("flow.ticket_launched", code=ticket.code)
+
+    def _launch(self, ticket_id: int) -> None:
+        task = asyncio.create_task(
+            self._execute_ticket(ticket_id, self._run_id), name=f"cascade-ticket-{ticket_id}"
+        )
         self._tasks[ticket_id] = task
 
-        def _forget(_task: asyncio.Task, tid: int = ticket_id) -> None:
-            if self._tasks.get(tid) is _task:
+        def _forget(done: asyncio.Task, tid: int = ticket_id) -> None:
+            if self._tasks.get(tid) is done:
                 self._tasks.pop(tid, None)
 
         task.add_done_callback(_forget)
-        return True, f"{ticket.code} lancé"
 
     # ------------------------------------------------------------------ #
     # Flow loop
     # ------------------------------------------------------------------ #
 
-    async def _flow_loop(self) -> None:
+    async def _flow_loop(self, project_id: int) -> None:
         config = get_config()
         launched = 0
         try:
             while not self._stop_event.is_set():
-                tickets = await self.db.list_tickets()
-                edges = [(edge.ticket_id, edge.depends_on_id) for edge in await self.db.edges()]
-                ready_ids = dag_engine.ready_ticket_ids(tickets, edges)
+                tickets = await self.db.list_tickets(project_id)
+                edges = [
+                    (edge.ticket_id, edge.depends_on_id)
+                    for edge in await self.db.edges(project_id)
+                ]
                 free_slots = max(0, config.max_parallel - len(self._tasks))
-                for ticket_id in ready_ids:
+                for ticket_id in dag_engine.ready_ticket_ids(tickets, edges):
                     if free_slots <= 0 or self._stop_event.is_set():
                         break
                     if ticket_id in self._tasks:
                         continue
-                    task = asyncio.create_task(
-                        self._execute_ticket(ticket_id, self._run_id), name=f"cascade-ticket-{ticket_id}"
-                    )
-                    self._tasks[ticket_id] = task
+                    self._launch(ticket_id)
                     launched += 1
                     free_slots -= 1
 
                 if not self._tasks:
                     break
-
-                done, _ = await asyncio.wait(list(self._tasks.values()), return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(
+                    list(self._tasks.values()), return_when=asyncio.FIRST_COMPLETED
+                )
                 for task in done:
                     for ticket_id, candidate in list(self._tasks.items()):
                         if candidate is task:
                             self._tasks.pop(ticket_id, None)
 
             if self._stop_event.is_set():
-                self._set_message("Flot arrêté")
+                self._set_message(t("flow.stopped"))
             else:
-                tickets = await self.db.list_tickets()
-                remaining = [ticket for ticket in tickets if ticket.status == "ready"]
-                review = [ticket for ticket in tickets if ticket.status == "review"]
+                tickets = await self.db.list_tickets(project_id)
+                remaining = sum(1 for ticket in tickets if ticket.status == "ready")
+                review = sum(1 for ticket in tickets if ticket.status == "review")
                 if remaining:
-                    self._set_message(
-                        f"Flot terminé — {len(remaining)} ticket(s) bloqué(s) par des dépendances non terminées"
-                    )
+                    self._set_message(t("flow.finished_blocked", count=remaining))
                 elif review:
-                    self._set_message(
-                        f"Flot en pause — {len(review)} ticket(s) en revue à valider avant de continuer"
-                    )
+                    self._set_message(t("flow.finished_review", count=review))
                 else:
                     elapsed = time.monotonic() - self._started_at
-                    self._set_message(f"Flot terminé en {elapsed:.1f}s · {launched} ticket(s) exécuté(s)")
+                    self._set_message(
+                        t("flow.finished_time", seconds=elapsed, count=launched)
+                    )
         except asyncio.CancelledError:
-            self._set_message("Flot interrompu")
+            self._set_message(t("flow.interrupted"))
             raise
         except Exception as exc:  # noqa: BLE001
-            self._set_message(f"Erreur du flot : {type(exc).__name__} — {exc}")
+            self._set_message(t("flow.error", type=type(exc).__name__, message=exc))
         finally:
             for task in list(self._tasks.values()):
                 if not task.done():
@@ -192,7 +211,9 @@ class Orchestrator:
 
         return emit
 
-    async def _build_context(self, ticket: TicketDTO, config: AppConfig) -> AgentContext:
+    async def _build_context(
+        self, ticket: TicketDTO, config: AppConfig, workspace: Path
+    ) -> AgentContext:
         parents: list[dict[str, Any]] = []
         for ref in ticket.parents:
             parent = await self.db.get_ticket(ref.id)
@@ -213,34 +234,79 @@ class Orchestrator:
             title=ticket.title,
             intent=ticket.intent,
             spec=ticket.spec,
-            workspace=config.workspace(),
+            workspace=workspace,
             agent_role=ticket.agent_role,
             parents=parents,
             changed_files=ticket.changed_files,
         )
 
+    async def _ticket_workspace(self, ticket: TicketDTO) -> tuple[Path, str, str]:
+        """Return ``(path, log message, log level)`` for the ticket checkout.
+
+        Falls back to the repository root (with a warning) when the project is
+        not a usable git repository, so it remains usable until initialised.
+        """
+        project: ProjectDTO | None = await self.db.get_project(ticket.project_id)
+        if project is None:
+            raise ValueError(t("flow.ticket_no_project"))
+        root = Path(project.path).expanduser()
+        base_branch = ""
+        for ref in ticket.parents:
+            parent = await self.db.get_ticket(ref.id)
+            if parent is not None and parent.worktree_branch:
+                base_branch = parent.worktree_branch
+                break
+        try:
+            info = await worktrees.ensure_worktree(project, ticket.code, base=base_branch or None)
+        except worktrees.WorktreeError as exc:
+            return root, t("flow.worktree_unavailable", error=exc, path=root), "warn"
+
+        await self.db.update_ticket(
+            ticket.id, worktree_path=str(info.path), worktree_branch=info.branch
+        )
+        if info.created and base_branch:
+            message = t(
+                "log.worktree_created",
+                branch=info.branch,
+                base=base_branch,
+                path=info.path,
+            )
+        elif info.created:
+            message = t("log.worktree_created_new", branch=info.branch, path=info.path)
+        else:
+            message = t("log.worktree_reused", branch=info.branch, path=info.path)
+        return info.path, message, "info"
+
     async def _execute_ticket(self, ticket_id: int, run_id: str) -> AgentResult | None:
         config = get_config()
         ticket = await self.db.get_ticket(ticket_id)
-        if ticket is None:
+        if ticket is None or ticket.status == "running":
+            # Already picked up (double click or parallel launch): run once.
             return None
-        if ticket.status == "running":
-            # Already picked up (e.g. double click): do not launch twice.
-            return None
+
         emit = self._emitter(ticket_id, run_id)
         self._active.add(ticket_id)
         await self.db.set_status(ticket_id, "running")
-        await emit("step", f"━━ {ticket.code} · {ticket.title} ━━")
+        await emit("step", t("log.run_header", code=ticket.code, title=ticket.title))
         if config.effective_dry_run:
-            await emit("info", "Mode Dry-Run (aucun appel LLM, aucune écriture réelle).")
+            await emit("info", t("log.dry_run"))
         try:
+            try:
+                workspace, note, level = await self._ticket_workspace(ticket)
+            except ValueError as exc:
+                await self.db.set_status(ticket_id, "review")
+                await emit("error", str(exc))
+                return AgentResult(success=False, error=str(exc))
+            await emit(level, note)
             if not config.effective_dry_run and not config.has_credentials:
-                await emit("error", "Aucune clé API configurée — bascule en Dry-Run.")
-            context = await self._build_context(ticket, config)
+                await emit("error", t("log.no_credentials"))
+
+            context = await self._build_context(ticket, config, workspace)
             for parent in context.parents:
+                files = ", ".join(parent.get("changed_files") or []) or t("log.no_files")
                 await emit(
                     "info",
-                    f"Contexte parent : {parent['code']} · fichiers {', '.join(parent.get('changed_files') or []) or 'n/a'}",
+                    t("log.parent_context", code=parent["code"], files=files),
                 )
             agent: BaseAgent = build_agent(ticket.agent_role, config, emit, run_id=run_id)
             result = await agent.run(context)
@@ -251,25 +317,33 @@ class Orchestrator:
                 )
                 target = "done" if config.auto_validate else "review"
                 await self.db.set_status(ticket_id, target)
-                await emit(
-                    "success",
-                    f"{ticket.code} terminé → {dag_engine_status(target)}"
-                    + (f" · {len(changed)} fichier(s) modifié(s)" if changed else ""),
-                )
+                message = t("log.ticket_done", code=ticket.code, status=status_label(target))
+                if changed:
+                    message += t("log.files_changed", count=len(changed))
+                await emit("success", message)
             else:
                 await self.db.update_ticket(
-                    ticket_id, summary=result.summary or "Échec de l'agent.", changed_files=changed
+                    ticket_id,
+                    summary=result.summary or t("log.agent_failed"),
+                    changed_files=changed,
                 )
                 await self.db.set_status(ticket_id, "review")
-                await emit("error", f"{ticket.code} en échec → Revue. {result.error or ''}".strip())
+                await emit(
+                    "error",
+                    t(
+                        "log.ticket_failed",
+                        code=ticket.code,
+                        error=(result.error or "").strip(),
+                    ).strip(),
+                )
             return result
         except asyncio.CancelledError:
             await self.db.set_status(ticket_id, "ready")
-            await emit("warn", f"{ticket.code} interrompu — remis en Prêt.")
+            await emit("warn", t("log.ticket_cancelled", code=ticket.code))
             raise
         except Exception as exc:  # noqa: BLE001
             await self.db.set_status(ticket_id, "review")
-            await emit("error", f"Exception : {type(exc).__name__} — {exc}")
+            await emit("error", t("log.exception", type=type(exc).__name__, message=exc))
             return AgentResult(success=False, error=str(exc))
         finally:
             self._active.discard(ticket_id)
@@ -283,36 +357,42 @@ class Orchestrator:
         if ticket is None:
             return None
         if ticket_id in self._active:
-            return AgentResult(success=False, error="Une exécution est déjà en cours sur ce ticket")
+            return AgentResult(success=False, error=t("flow.spec_busy"))
+
         config = get_config()
         run_id = str(uuid.uuid4())
         emit = self._emitter(ticket_id, run_id)
         self._active.add(ticket_id)
-        previous_status = ticket.status
-        if previous_status == "backlog":
+        if ticket.status == "backlog":
             await self.db.set_status(ticket_id, "spec")
-        await emit("step", f"━━ Spécification de {ticket.code} par l'agent Spec ━━")
+        await emit("step", t("log.spec_start", code=ticket.code))
         try:
-            context = await self._build_context(ticket, config)
-            agent = SpecAgent(config, emit, run_id=run_id)
-            result = await agent.run(context)
+            project = await self.db.get_project(ticket.project_id)
+            workspace = (
+                Path(project.path).expanduser() if project is not None else config.workspace()
+            )
+            if not workspace.is_dir():
+                message = t("flow.project_missing", path=workspace)
+                await emit("error", message)
+                return AgentResult(success=False, error=message)
+            context = await self._build_context(ticket, config, workspace)
+            result = await SpecAgent(config, emit, run_id=run_id).run(context)
             if result.success and result.summary.strip():
                 await self.db.update_ticket(ticket_id, spec=result.summary)
-                await emit("success", f"Spec enregistrée ({len(result.summary)} caractères) — à valider.")
+                await emit(
+                    "success", t("log.spec_saved", count=len(result.summary))
+                )
             else:
-                await emit("error", f"Échec de la génération : {result.error or 'contenu vide'}")
+                await emit(
+                    "error",
+                    t("log.spec_failed", error=result.error or t("log.spec_empty")),
+                )
             return result
         except asyncio.CancelledError:
-            await emit("warn", "Génération de spec interrompue.")
+            await emit("warn", t("log.spec_cancelled"))
             raise
         finally:
             self._active.discard(ticket_id)
-
-
-def dag_engine_status(status: str) -> str:
-    from .models import STATUS_META
-
-    return STATUS_META.get(status, {}).get("label", status)
 
 
 orchestrator = Orchestrator()

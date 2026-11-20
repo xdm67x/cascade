@@ -5,6 +5,7 @@ from __future__ import annotations
 from nicegui import ui
 
 from core.models import ROLE_META, STATUS_META
+from i18n import status_label
 
 # Design tokens -------------------------------------------------------------
 BG = "#0B0D11"
@@ -89,6 +90,8 @@ html, body {{
 .workspace-field .q-field__control {{ height: 34px; min-height: 34px; }}
 .workspace-field .q-field__control::before {{ border-color: {BORDER}; }}
 .workspace-field input {{ font-size: 12px; font-family: "SF Mono", ui-monospace, monospace; }}
+.workspace-field .q-field__native span {{ font-size: 12px; color: {TEXT}; overflow: hidden; text-overflow: ellipsis; }}
+.workspace-field .q-field__label {{ font-size: 11px; }}
 
 .segmented {{
   display: flex; background: {SURFACE}; border: 1px solid {BORDER};
@@ -375,14 +378,14 @@ def notify(message: str, *, type: str | None = None, position: str = "bottom", *
 
 
 def status_chip(status: str) -> ui.element:
-    meta = STATUS_META.get(status, {"label": status, "color": MUTED, "dot": MUTED})
+    meta = STATUS_META.get(status, {"color": MUTED, "dot": MUTED})
     return ui.element("span").classes("badge-soft").style(
         f"color:{meta['color']};background:{meta['dot']}14;border:1px solid {meta['dot']}33"
     )
 
 
 def fill_status_chip(element: ui.element, status: str) -> None:
-    meta = STATUS_META.get(status, {"label": status, "color": MUTED, "dot": MUTED})
+    meta = STATUS_META.get(status, {"color": MUTED, "dot": MUTED})
     element.clear()
     element.style(
         f"color:{meta['color']};background:{meta['dot']}14;border:1px solid {meta['dot']}33"
@@ -391,7 +394,9 @@ def fill_status_chip(element: ui.element, status: str) -> None:
         ui.element("span").style(
             f"width:6px;height:6px;border-radius:50%;background:{meta['dot']};display:inline-block"
         )
-        ui.label(meta["label"]).style(f"color:{meta['color']};font-size:11px;font-weight:600")
+        ui.label(status_label(status)).style(
+            f"color:{meta['color']};font-size:11px;font-weight:600"
+        )
 
 
 def role_chip(role: str) -> ui.element:
@@ -444,3 +449,72 @@ def stat_chip(value: str, label: str, color: str = TEXT) -> ui.element:
         ui.label(value).classes("n").style(f"color:{color}")
         ui.label(label).classes("l")
     return chip
+
+
+# --------------------------------------------------------------------------- #
+# Form fields (dark styling + i18n labels in one place)
+# --------------------------------------------------------------------------- #
+
+
+def text_input(
+    label: str = "",
+    value: str = "",
+    *,
+    placeholder: str = "",
+    mono: bool = False,
+    password: bool = False,
+    width: str | None = None,
+) -> ui.input:
+    element = ui.input(
+        label=label, value=value, placeholder=placeholder,
+        password=password, password_toggle_button=password,
+    ).props("outlined dense dark").classes("field-dark" + (" mono" if mono else ""))
+    if width is None:
+        element.classes("w-full")
+    else:
+        element.style(f"width:{width}")
+    return element
+
+
+def text_area(
+    label: str = "",
+    value: str = "",
+    *,
+    placeholder: str = "",
+    height: str | None = None,
+    autogrow: bool = False,
+) -> ui.textarea:
+    element = ui.textarea(
+        label=label, value=value, placeholder=placeholder
+    ).props("outlined dense dark" + (" autogrow" if autogrow else "")).classes("field-dark w-full")
+    if height:
+        element.style(f"height:{height}")
+    return element
+
+
+def number_field(
+    label: str, value: float, *, minimum: float = 0, maximum: float = 100, step: float = 1
+) -> ui.number:
+    return (
+        ui.number(label=label, value=value, min=minimum, max=maximum, step=step)
+        .props("outlined dense dark")
+        .classes("field-dark w-full")
+    )
+
+
+def select_field(
+    options: dict,
+    *,
+    value=None,
+    label: str = "",
+    multiple: bool = False,
+    clearable: bool = False,
+    on_change=None,
+) -> ui.select:
+    element = ui.select(
+        options, value=value, label=label, multiple=multiple, clearable=clearable,
+        on_change=on_change,
+    ).props("outlined dense dark")
+    if multiple:
+        element.props("use-chips")
+    return element.classes("field-dark w-full")

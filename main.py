@@ -17,7 +17,7 @@ from pathlib import Path
 
 from nicegui import app, ui
 
-from config import APP_HOME, config_manager, get_config
+from config import APP_HOME, get_config
 from core.database import db
 from ui import dag_view, header, kanban_board, theme, ticket_drawer
 from ui.dag_view import ZOOM_SCRIPT
@@ -29,11 +29,11 @@ FAVICON = ROOT / "assets" / "favicon.svg"
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Cascade — agentic Kanban IDE")
-    parser.add_argument("--web", action="store_true", help="ouvrir en navigateur au lieu de la fenêtre native")
-    parser.add_argument("--port", type=int, default=8080, help="port du serveur (mode web)")
-    parser.add_argument("--host", default="127.0.0.1", help="adresse d'écoute (mode web)")
-    parser.add_argument("--no-seed", action="store_true", help="ne pas créer les tickets de démonstration")
-    parser.add_argument("--reload", action="store_true", help="rechargement à chaud du code (développement)")
+    parser.add_argument("--web", action="store_true", help="open in the browser instead of the native window")
+    parser.add_argument("--port", type=int, default=8080, help="server port (web mode)")
+    parser.add_argument("--host", default="127.0.0.1", help="listen address (web mode)")
+    parser.add_argument("--no-seed", action="store_true", help="do not create the demo tickets")
+    parser.add_argument("--reload", action="store_true", help="hot reload the code (development)")
     return parser.parse_args(argv)
 
 
@@ -115,12 +115,9 @@ async def _prepare() -> None:
     """Prepare storage before the first client connects."""
     APP_HOME.mkdir(parents=True, exist_ok=True)
     await db.init(seed=not _ARGS.no_seed)
-    cfg = get_config()
-    workspace = cfg.workspace()
-    if not workspace.is_dir():
-        fallback = Path.home() / "dev"
-        fallback.mkdir(parents=True, exist_ok=True)
-        config_manager.update(workspace_path=str(fallback))
+    project = await db.active_project()
+    if project is not None:
+        await db.set_active_project(project.id)
 
 
 def main() -> None:
@@ -129,10 +126,9 @@ def main() -> None:
     native = not _ARGS.web and os.environ.get("CASCADE_HEADLESS") != "1"
     cfg = get_config()
     mode = "Dry-Run" if cfg.effective_dry_run else cfg.model
-    print(f"Cascade · workspace={cfg.workspace_path} · mode={mode}")
-    print(f"Config: {APP_HOME / 'config.json'} · DB: {APP_HOME / 'cascade.db'}")
+    print(f"Cascade · mode={mode} · config={APP_HOME / 'config.json'} · db={APP_HOME / 'cascade.db'}")
     if not native:
-        print(f"Interface web : http://{_ARGS.host}:{_ARGS.port}")
+        print(f"Web interface: http://{_ARGS.host}:{_ARGS.port}")
     ui.run(
         native=native,
         window_size=(1440, 900),

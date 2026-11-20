@@ -12,6 +12,8 @@ from collections import defaultdict, deque
 from collections.abc import Iterable, Sequence
 from typing import Protocol
 
+from i18n import t
+
 from .models import STATUS_META
 
 
@@ -27,7 +29,7 @@ class CycleError(ValueError):
 
     def __init__(self, cycle: list[int]) -> None:
         self.cycle = cycle
-        super().__init__("Cycle détecté : " + " → ".join(str(node) for node in cycle))
+        super().__init__("Dependency cycle: " + " → ".join(str(node) for node in cycle))
 
 
 def build_parents(edges: Iterable[tuple[int, int]]) -> dict[int, set[int]]:
@@ -219,7 +221,8 @@ def mermaid_diagram(
     lines.append("  classDef blocked opacity:0.55,stroke-dasharray:4 3")
 
     if not tickets:
-        lines.append('  empty["Aucun ticket — créez-en un pour voir le graphe"]:::backlog')
+        label = _escape(t("dag.empty_node"))
+        lines.append(f'  empty["{label}"]:::backlog')
         return "\n".join(lines)
 
     for ticket in tickets:

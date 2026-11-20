@@ -1,36 +1,31 @@
-"""Spec agent: explores the target workspace and writes a structured Markdown spec."""
+"""Spec agent: explores the target repository and writes a structured Markdown spec."""
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 from pathlib import Path
+
+from i18n import language_name, t
 
 from .base_agent import AgentResult, BaseAgent, DryRunMixin, shorten
 from .tools import AgentContext
 
-SPEC_SYSTEM_PROMPT = """Tu es l'agent **Spec** de Cascade, un ingénieur produit/technique senior.
-Ta mission : transformer une intention brute en une spécification d'implémentation
-précise, réaliste et directement actionnable par un agent développeur.
+SPEC_SYSTEM_PROMPT = """You are Cascade's **Spec** agent, a senior product/technical engineer.
+Your mission: turn a raw intent into a precise, realistic implementation
+specification that a developer agent can execute directly.
 
-Méthode imposée :
-1. Explore le workspace avec `list_files` (profondeur 3), puis lis les fichiers clés
-   (`README.md`, `pyproject.toml`, `package.json`, fichier d'entrée principal) avec `read_file`.
-2. Déduis la stack, les conventions de nommage et les points d'intégration réels.
-3. Rédige la spec en Markdown **en français**, avec exactement ces sections :
+Required method:
+1. Explore the workspace with `list_files` (depth 3), then read key files
+   (`README.md`, `pyproject.toml`, `package.json`, main entry point) with `read_file`.
+2. Infer the stack, naming conventions and real integration points.
+3. Write the spec in Markdown using the exact section titles given in the user message.
 
-# <Titre du ticket>
-## Contexte technique
-## Plan d'implémentation
-## Fichiers cibles
-| Fichier | Action | Détail |
-## Critères d'acceptation
-- [ ] ...
-
-Contraintes :
-- Ne modifie AUCUN fichier (tu n'as que list_files/read_file).
-- Cite des chemins de fichiers réels du workspace quand ils existent.
-- Sois concret : signatures, structures de données, cas limites, tests attendus.
-- Termine par la spec complète, sans commentaire autour ni bloc de code englobant.
+Constraints:
+- Modify NO file (you only have list_files/read_file).
+- Reference real workspace file paths when they exist.
+- Be concrete: signatures, data structures, edge cases, expected tests.
+- End with the complete spec, no surrounding commentary and no wrapping code fence.
 """
 
 
@@ -45,10 +40,21 @@ class SpecAgent(BaseAgent, DryRunMixin):
     # ------------------------------------------------------------------ #
 
     def _initial_prompt(self, context: AgentContext) -> str:
+        sections = "\n".join(
+            [
+                f"# {context.title}",
+                f"## {t('spec.context')}",
+                f"## {t('spec.plan')}",
+                f"## {t('spec.targets')}",
+                f"## {t('spec.acceptance')}",
+                "- [ ] ...",
+            ]
+        )
         return (
             context.prompt_block()
-            + "\n\nExplore le workspace puis produis la spécification Markdown complète. "
-            "Ne réponds rien d'autre que la spec."
+            + f"\n\nExplore the workspace, then produce the complete Markdown specification "
+            f"in {language_name()} with exactly these sections:\n{sections}\n\n"
+            "Answer with the spec only."
         )
 
     def _extract_summary(self, content: str) -> str:
@@ -64,34 +70,34 @@ class SpecAgent(BaseAgent, DryRunMixin):
 
     async def _run_dry(self, context: AgentContext) -> AgentResult:
         root = context.workspace
-        await self.emit("thinking", f"Mode Dry-Run — inspection de {root}")
+        await self.emit("thinking", t("spec.dry_thinking", path=root))
         await self._beat(0.4)
         tree = await self.tools.file_tree(max_entries=90)
-        await self.emit("tool", "→ list_files(\".\", depth=3)")
+        await self.emit("tool", '→ list_files(".", depth=3)')
         await self.emit("tool", shorten(tree, 900))
         await self._beat(0.3)
 
         stack = self._detect_stack(root)
-        await self.emit("thinking", f"Stack détectée : {stack}")
+        await self.emit("thinking", t("spec.dry_stack", stack=stack))
         for candidate in ("README.md", "pyproject.toml", "package.json"):
             path = root / candidate
             if path.is_file():
-                await self.emit("tool", f"→ read_file(\"{candidate}\")")
+                await self.emit("tool", t("spec.dry_reading", path=candidate))
                 try:
                     head = path.read_text(encoding="utf-8", errors="replace")[:900]
                 except OSError:
-                    head = "(illisible)"
+                    head = t("common.unknown")
                 await self.emit("tool", shorten(head, 700))
                 await self._beat(0.2)
                 break
 
-        files = self._target_files(context, root)
+        files = self.target_files(context, root)
         spec = self._compose_spec(context, stack, files, tree)
-        await self.emit("step", "Rédaction de la spécification (4 sections)")
-        for section in ("Contexte technique", "Plan d'implémentation", "Fichiers cibles", "Critères d'acceptation"):
+        await self.emit("step", t("spec.dry_writing"))
+        for key in ("context", "plan", "targets", "acceptance"):
             await self._beat(0.25)
-            await self.emit("info", f"✓ {section}")
-        await self.emit("success", f"Spécification générée ({len(spec)} caractères).")
+            await self.emit("info", t("spec.dry_section", section=t(f"spec.{key}")))
+        await self.emit("success", t("spec.dry_generated", count=len(spec)))
         return AgentResult(success=True, summary=spec)
 
     @staticmethod
@@ -107,7 +113,7 @@ class SpecAgent(BaseAgent, DryRunMixin):
         }
         found = [label for marker, label in markers.items() if (root / marker).exists()]
         if not found:
-            suffixes = {p.suffix for p in root.glob("*.*") if p.is_file()}
+            suffixes = {path.suffix for path in root.glob("*.*") if path.is_file()}
             guess = {
                 ".py": "Python",
                 ".ts": "TypeScript",
@@ -117,47 +123,77 @@ class SpecAgent(BaseAgent, DryRunMixin):
                 ".js": "JavaScript",
             }
             found = [label for suffix, label in guess.items() if suffix in suffixes]
-        return " + ".join(found) or "stack non détectée (dépôt vide ou générique)"
+        return " + ".join(found) or t("spec.stack_unknown")
 
     @staticmethod
-    def _target_files(context: AgentContext, root: Path) -> list[tuple[str, str, str]]:
+    def target_files(context: AgentContext, root: Path) -> list[tuple[str, str, str]]:
+        """Return ``(path, action code, localized detail)`` target files.
+
+        Action codes are language-independent: ``create``, ``modify`` or ``read``.
+        """
         text = f"{context.title} {context.intent}".lower()
         existing = {
-            p.relative_to(root).as_posix()
-            for p in root.rglob("*")
-            if p.is_file() and ".git" not in p.parts and "node_modules" not in p.parts
+            path.relative_to(root).as_posix()
+            for path in root.rglob("*")
+            if path.is_file() and ".git" not in path.parts and "node_modules" not in path.parts
         }
-        if any(word in text for word in ("test", "qualité", "qualite", "couverture", "pytest")):
+        if any(
+            word in text
+            for word in (
+                "test",
+                "quality",
+                "qualité",
+                "qualite",
+                "coverage",
+                "couverture",
+                "pytest",
+            )
+        ):
             candidates = [
-                ("tests/test_integration.py", "créer", "Scénarios bout-en-bout et fixtures partagées"),
-                ("tests/conftest.py", "modifier", "Fixtures de workspace temporaire"),
-                ("pyproject.toml", "modifier", "Configuration pytest et couverture"),
+                ("tests/test_integration.py", "create", "spec.target_test"),
+                ("tests/conftest.py", "modify", "spec.target_conftest"),
+                ("pyproject.toml", "modify", "spec.target_pyproject"),
             ]
         elif any(word in text for word in ("document", "doc", "readme", "documentation")):
             candidates = [
-                ("docs/architecture.md", "créer", "Vue d'ensemble, flux de données, décisions"),
-                ("README.md", "modifier", "Section usage et démarrage rapide"),
+                ("docs/architecture.md", "create", "spec.target_docs"),
+                ("README.md", "modify", "spec.target_readme"),
             ]
-        elif any(word in text for word in ("métrique", "metrique", "prometheus", "observabilité", "observabilite", "endpoint /metrics")):
+        elif any(
+            word in text
+            for word in (
+                "metric",
+                "métrique",
+                "metrique",
+                "prometheus",
+                "observability",
+                "observabilité",
+                "observabilite",
+                "endpoint /metrics",
+            )
+        ):
             candidates = [
-                ("src/observability/metrics.py", "créer", "Compteurs, histogrammes, registre partagé"),
-                ("src/observability/__init__.py", "créer", "Initialisation du registre"),
-                ("main.py", "modifier", "Exposition de l'endpoint /metrics"),
+                ("src/observability/metrics.py", "create", "spec.target_metrics"),
+                ("src/observability/__init__.py", "create", "spec.target_metrics_init"),
+                ("main.py", "modify", "spec.target_main"),
             ]
-        elif any(word in text for word in ("cache", "redis", "mémoire", "memoire")):
+        elif any(word in text for word in ("cache", "redis", "memory", "mémoire", "memoire")):
             candidates = [
-                ("src/cache/redis_cache.py", "créer", "Client async, TTL configurable, invalidation par préfixe"),
-                ("src/cache/__init__.py", "créer", "Expose `get_cache()` et les types publics"),
-                ("tests/test_redis_cache.py", "créer", "Hit/miss, expiration TTL, invalidation"),
-                ("config.py", "modifier", "Ajout de `cache_ttl_seconds` et `redis_url`"),
+                ("src/cache/redis_cache.py", "create", "spec.target_cache"),
+                ("src/cache/__init__.py", "create", "spec.target_cache_init"),
+                ("tests/test_redis_cache.py", "create", "spec.target_cache_tests"),
+                ("config.py", "modify", "spec.target_config"),
             ]
         else:
             slug = re.sub(r"[^a-z0-9]+", "_", context.title.lower()).strip("_")[:32] or "module"
             candidates = [
-                (f"src/{slug}.py", "créer", "Implémentation principale du ticket"),
-                (f"tests/test_{slug}.py", "créer", "Tests unitaires des cas nominaux et limites"),
+                (f"src/{slug}.py", "create", "spec.target_generic"),
+                (f"tests/test_{slug}.py", "create", "spec.target_generic_tests"),
             ]
-        return [(path, "modifier" if path in existing else action, detail) for path, action, detail in candidates]
+        return [
+            (path, "modify" if path in existing else action, t(detail_key))
+            for path, action, detail_key in candidates
+        ]
 
     def _compose_spec(
         self,
@@ -166,59 +202,54 @@ class SpecAgent(BaseAgent, DryRunMixin):
         files: list[tuple[str, str, str]],
         tree: str,
     ) -> str:
-        import datetime as dt
-
         intent = context.intent.strip() or context.title
-        parents = context.parents
         parent_block = ""
-        if parents:
-            parent_block = "\n## Dépendances déjà livrées\n" + "\n".join(
-                f"- **{p.get('code')}** — {p.get('title')} (fichiers : "
-                f"{', '.join(p.get('changed_files') or []) or 'n/a'})"
-                for p in parents
+        if context.parents:
+            parent_block = f"\n## {t('spec.parents')}\n" + "\n".join(
+                f"- **{parent.get('code')}** — {parent.get('title')} ("
+                + t("tool.prompt_parent_files", files=", ".join(parent.get("changed_files") or []))
+                + ")"
+                for parent in context.parents
             )
-        steps = [
-            "Cartographier les points d'intégration dans le workspace et confirmer la stack.",
-            f"Créer les modules cibles et y implémenter : {intent.lower()}.",
-            "Câbler la configuration (valeurs par défaut sûres, surcharge par variables d'environnement).",
-            "Ajouter les tests unitaires et d'intégration couvrant les cas limites.",
-            "Mettre à jour la documentation et vérifier le build/tests.",
-        ]
+        steps = [t(f"spec.plan_{index}", intent=intent.lower()) for index in range(1, 6)]
         acceptance = [
-            f"Le comportement décrit par « {context.title} » est implémenté et accessible via l'API publique.",
-            "Les nouveaux chemins d'exécution sont couverts par des tests automatisés qui passent.",
-            "Aucune régression : la suite de tests existante reste verte.",
-            "La configuration est documentée et dispose de valeurs par défaut sûres.",
-            "Les erreurs sont gérées explicitement (timeouts, entrées invalides, indisponibilité).",
+            t(f"spec.acceptance_{index}", title=context.title) for index in range(1, 6)
         ]
-        files_table = "\n".join(f"| `{path}` | {action} | {detail} |" for path, action, detail in files)
+        files_table = "\n".join(
+            f"| `{path}` | {t(f'spec.action_{action}')} | {detail} |"
+            for path, action, detail in files
+        )
         tree_excerpt = "\n".join(tree.splitlines()[:40])
+        plan_block = "\n".join(f"{index}. {step}" for index, step in enumerate(steps, start=1))
+        acceptance_block = "\n".join(f"- [ ] {item}" for item in acceptance)
+        footer = t("spec.footer", date=dt.date.today().isoformat())
         return f"""# {context.title}
 
-## Contexte technique
-- Workspace : `{context.workspace}`
-- Stack détectée : {stack}
-- Ticket : {context.ticket_code} · agent cible `{context.agent_role}`
-- Intention : {intent}
+## {t('spec.context')}
+- {t('spec.workspace')}: `{context.workspace}`
+- {t('spec.stack')}: {stack}
+- {t('spec.ticket')}: {context.ticket_code} · {t('spec.agent')} `{context.agent_role}`
+- {t('spec.intent')}: {intent}
 {parent_block}
 
-Extrait du dépôt au moment de la spécification :
+{t('spec.excerpt')}
 
 ```text
 {tree_excerpt}
 ```
 
-## Plan d'implémentation
-""" + "\n".join(f"{index}. {step}" for index, step in enumerate(steps, start=1)) + f"""
+## {t('spec.plan')}
+{plan_block}
 
-## Fichiers cibles
-| Fichier | Action | Détail |
+## {t('spec.targets')}
+| {t('spec.table_file')} | {t('spec.table_action')} | {t('spec.table_detail')} |
 | --- | --- | --- |
 {files_table}
 
-## Critères d'acceptation
-""" + "\n".join(f"- [ ] {item}" for item in acceptance) + f"""
+## {t('spec.acceptance')}
+{acceptance_block}
 
 ---
-*Spec générée en mode Dry-Run le {dt.date.today().isoformat()} — modèle simulé, éditable dans Cascade.*
+
+{footer}
 """

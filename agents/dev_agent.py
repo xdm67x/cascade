@@ -1,24 +1,26 @@
-"""Developer agent: implements the validated spec in the workspace, then verifies it."""
+"""Developer agents: implement the validated spec, then verify it."""
 
 from __future__ import annotations
+
+from i18n import t
 
 from .base_agent import AgentResult, BaseAgent, DryRunMixin, shorten
 from .spec_agent import SpecAgent
 from .tools import AgentContext
 
-DEV_SYSTEM_PROMPT = """Tu es l'agent **Coder** de Cascade, un développeur senior autonome.
-Tu implémentes la spécification fournie dans le workspace courant.
+DEV_SYSTEM_PROMPT = """You are Cascade's **Coder** agent, a senior autonomous developer.
+Implement the provided specification in the current workspace.
 
-Règles :
-- Inspecte d'abord le dépôt (`list_files`, `read_file`) pour respecter les conventions existantes.
-- Écris du code complet et typé ; jamais de `TODO`, de placeholder ni de pseudo-code.
-- Utilise `write_file` avec le contenu COMPLET du fichier (pas de patch partiel).
-- Lance les tests ou le build pertinents via `run_shell_command` et corrige les échecs.
-- Ne sors jamais du workspace, ne touche pas au dossier `.git`.
-- Termine par un bloc commençant exactement par `RÉSUMÉ:` suivi de :
-  * ce qui a été fait,
-  * les fichiers créés/modifiés (chemins relatifs),
-  * comment cela a été vérifié (commande + résultat).
+Rules:
+- Inspect the repository first (`list_files`, `read_file`) to follow existing conventions.
+- Write complete, typed code; never leave `TODO`, placeholders or pseudo-code.
+- Use `write_file` with the COMPLETE content of the file (no partial patch).
+- Run the relevant tests or build via `run_shell_command` and fix failures.
+- Never leave the workspace and never touch the `.git` folder.
+- End with a block starting exactly with `SUMMARY:` containing:
+  * what was done,
+  * the created/modified files (relative paths),
+  * how it was verified (command + result).
 """
 
 
@@ -28,36 +30,28 @@ class DevAgent(BaseAgent, DryRunMixin):
     system_prompt = DEV_SYSTEM_PROMPT
     tool_names = ("list_files", "read_file", "write_file", "run_shell_command")
 
-    # ------------------------------------------------------------------ #
-    # Real LLM mode
-    # ------------------------------------------------------------------ #
-
     def _initial_prompt(self, context: AgentContext) -> str:
         return (
             context.prompt_block()
-            + "\n\nImplémente cette spécification maintenant. "
-            "Vérifie ton travail puis termine par `RÉSUMÉ:`."
+            + "\n\nImplement this specification now. Verify your work, then finish with `SUMMARY:`."
         )
 
-    # ------------------------------------------------------------------ #
-    # Dry-run mode
-    # ------------------------------------------------------------------ #
-
     async def _run_dry(self, context: AgentContext) -> AgentResult:
-        await self.emit("thinking", "Mode Dry-Run — simulation d'implémentation (aucune écriture réelle).")
+        await self.emit("thinking", t("dev.dry_thinking"))
         await self._beat(0.3)
         tree = await self.tools.file_tree(max_entries=60)
-        await self.emit("tool", "→ list_files(\".\", depth=2)")
+        await self.emit("tool", '→ list_files(".", depth=2)')
         await self.emit("tool", shorten(tree, 420))
 
-        targets = SpecAgent._target_files(context, context.workspace)
+        targets = SpecAgent.target_files(context, context.workspace)
         changed: list[str] = []
-        await self.emit("step", f"Plan d'édition : {len(targets)} fichier(s) cible(s)")
+        await self.emit("step", t("dev.dry_plan", count=len(targets)))
         for path, action, detail in targets:
             await self._beat(0.45)
-            verb = "write_file" if action in ("créer", "modifier") else "read_file"
+            verb = "write_file" if action in ("create", "modify") else "read_file"
             await self.emit("tool", f'→ {verb}({{"path": "{path}"}})')
-            await self.emit("info", f"{action.capitalize()} {path} — {detail}")
+            label = t(f"spec.action_{action}").capitalize()
+            await self.emit("info", f"{label} {path} — {detail}")
             changed.append(path)
 
         await self._beat(0.4)
@@ -66,14 +60,14 @@ class DevAgent(BaseAgent, DryRunMixin):
         await self.emit("tool", "5 passed, 0 failed (simulation)")
         await self._beat(0.3)
 
-        files_block = "\n".join(f"- `{path}`" for path in changed) or "- (aucun fichier)"
-        summary = (
-            f"Implémentation simulée de {context.ticket_code} : {context.title}.\n\n"
-            f"Fichiers touchés :\n{files_block}\n\n"
-            "Vérification : `uv run pytest -q` → 5 passed (simulation Dry-Run, "
-            "aucune modification réelle du workspace)."
+        files_block = "\n".join(f"- `{path}`" for path in changed) or t("dev.dry_files_none")
+        summary = t(
+            "dev.dry_summary",
+            code=context.ticket_code,
+            title=context.title,
+            files=files_block,
         )
-        await self.emit("success", "Implémentation simulée terminée.")
+        await self.emit("success", t("dev.dry_done"))
         return AgentResult(success=True, summary=summary, changed_files=changed)
 
 
@@ -84,42 +78,40 @@ class ArchitectAgent(DevAgent):
     label = "Agent Architect"
     system_prompt = (
         DEV_SYSTEM_PROMPT
-        + "\nEn tant qu'architecte, privilégie la structure : modules, interfaces, configuration, "
-        "migrations et documentation d'architecture. Justifie brièvement les décisions structurantes."
+        + "\nAs an architect, favour structure: modules, interfaces, configuration, migrations "
+        "and architecture documentation. Briefly justify structural decisions."
     )
 
     def _initial_prompt(self, context: AgentContext) -> str:
-        return context.prompt_block() + "\n\nConçois et implémente les changements d'architecture, puis termine par `RÉSUMÉ:`."
+        return (
+            context.prompt_block()
+            + "\n\nDesign and implement the architectural changes, then finish with `SUMMARY:`."
+        )
 
 
 class ReviewerAgent(BaseAgent, DryRunMixin):
     role = "reviewer"
     label = "Agent Reviewer"
     system_prompt = (
-        "Tu es l'agent **Reviewer** de Cascade. Tu relis le travail fourni (fichiers du workspace, "
-        "ticket, spec) comme une revue de code exigeante : bugs, cas limites, sécurité, tests manquants. "
-        "Tu ne modifies rien. Termine par `RÉSUMÉ:` avec un verdict (APPROUVÉ / À CORRIGER) et la liste "
-        "des points bloquants s'il y en a."
+        "You are Cascade's **Reviewer** agent. Review the delivered work (workspace files, "
+        "ticket, spec) as a demanding code review: bugs, edge cases, security, missing tests. "
+        "You modify nothing. Finish with `SUMMARY:` containing a verdict (APPROVED / CHANGES "
+        "REQUESTED) and the list of blocking points, if any."
     )
     tool_names = ("list_files", "read_file", "run_shell_command")
 
     async def _run_dry(self, context: AgentContext) -> AgentResult:
-        await self.emit("thinking", "Mode Dry-Run — revue statique du workspace.")
+        await self.emit("thinking", t("review.dry_thinking"))
         await self._beat(0.35)
         tree = await self.tools.file_tree(max_entries=50)
         await self.emit("tool", shorten(tree, 700))
         await self._beat(0.4)
-        await self.emit("info", "Vérification : conventions, gestion d'erreurs, couverture de tests.")
+        await self.emit("info", t("review.dry_check"))
         await self._beat(0.3)
-        summary = (
-            f"Revue simulée de {context.ticket_code}.\n\n"
-            "- Structure cohérente avec le dépôt.\n"
-            "- Gestion d'erreurs présente, pas de secret en dur.\n"
-            "- Suggestion : ajouter un test de cas limite sur les entrées vides.\n\n"
-            "Verdict : APPROUVÉ (Dry-Run)."
+        await self.emit("success", t("review.dry_done"))
+        return AgentResult(
+            success=True, summary=t("review.dry_summary", code=context.ticket_code)
         )
-        await self.emit("success", "Revue terminée.")
-        return AgentResult(success=True, summary=summary)
 
 
 AGENT_REGISTRY: dict[str, type[BaseAgent]] = {
@@ -132,5 +124,3 @@ AGENT_REGISTRY: dict[str, type[BaseAgent]] = {
 
 def build_agent(role: str, *args, **kwargs) -> BaseAgent:
     return AGENT_REGISTRY.get(role, DevAgent)(*args, **kwargs)
-
-

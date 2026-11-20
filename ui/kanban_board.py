@@ -5,6 +5,7 @@ from __future__ import annotations
 from nicegui import ui
 
 from core.models import STATUS_META, STATUSES, TicketDTO
+from i18n import status_label, t
 
 from . import theme
 from .state import AppState
@@ -97,13 +98,26 @@ def _empty_state(state: AppState) -> None:
             f"border:1px solid {theme.BORDER};display:flex;align-items:center;justify-content:center"
         ):
             ui.icon("water").style(f"font-size:26px;color:{theme.ACCENT_SOFT}")
-        ui.label("Le board est vide").style("font-size:16px;font-weight:600;color:#D7DBE5")
-        ui.label(
-            "Créez un premier ticket, laissez l'agent Spec le détailler, puis lancez le flot Cascade."
-        ).style(f"font-size:12.5px;color:{theme.MUTED};max-width:420px")
-        theme.button("Nouveau ticket", icon="add", on_click=lambda: state.open_new_ticket("backlog")).classes(
-            "btn-primary"
-        ).style("margin-top:6px")
+        if not state.projects:
+            ui.label(t("board.no_project_title")).style(
+                "font-size:16px;font-weight:600;color:#D7DBE5"
+            )
+            ui.label(t("board.no_project_body")).style(
+                f"font-size:12.5px;color:{theme.MUTED};max-width:420px"
+            )
+            theme.button(
+                t("board.no_project_cta"),
+                icon="create_new_folder",
+                on_click=lambda: state.open_new_project(),
+            ).classes("btn-primary").style("margin-top:6px")
+            return
+        ui.label(t("board.empty_title")).style("font-size:16px;font-weight:600;color:#D7DBE5")
+        ui.label(t("board.empty_body")).style(
+            f"font-size:12.5px;color:{theme.MUTED};max-width:420px"
+        )
+        theme.button(
+            t("board.empty_cta"), icon="add", on_click=lambda: state.open_new_ticket("backlog")
+        ).classes("btn-primary").style("margin-top:6px")
 
 
 def _column(state: AppState, status: str) -> None:
@@ -115,20 +129,19 @@ def _column(state: AppState, status: str) -> None:
                 f"width:7px;height:7px;border-radius:50%;background:{meta['dot']};"
                 f"box-shadow:0 0 8px {meta['dot']}66"
             )
-            ui.label(meta["label"]).classes("col-title").style(f"color:{meta['color']}")
+            ui.label(status_label(status)).classes("col-title").style(f"color:{meta['color']}")
             ui.label(str(len(tickets))).classes("col-count")
             ui.element("div").style("flex:1")
-            plus = theme.icon_button("add", tooltip="Nouveau ticket ici", color=theme.FAINT)
+            plus = theme.icon_button("add", tooltip=t("board.add_tooltip"), color=theme.FAINT)
             plus.on("click", lambda _event, s=status: state.open_new_ticket(s))
-        body = ui.element("div").classes("col-body")
-        with body:
+        with ui.element("div").classes("col-body"):
             if not tickets:
-                ui.label("Glissez un ticket ici").classes("col-empty")
+                ui.label(t("board.drop_hint")).classes("col-empty")
             for ticket in tickets:
                 _card(state, ticket)
             add = ui.element("div").classes("add-card")
             with add:
-                ui.label("+ Ajouter")
+                ui.label(t("board.add_card"))
             add.on("click", lambda _event, s=status: state.open_new_ticket(s))
 
 
@@ -138,10 +151,8 @@ def _card(state: AppState, ticket: TicketDTO) -> None:
         classes += " running"
     if ticket.status == "done":
         classes += " done"
-    card = (
-        ui.element("div")
-        .classes(classes)
-        .props(f'draggable="true" data-ticket-id="{ticket.id}"')
+    card = ui.element("div").classes(classes).props(
+        f'draggable="true" data-ticket-id="{ticket.id}"'
     )
     with card:
         with ui.row().classes("items-center w-full").style("gap:6px;flex-wrap:nowrap"):
@@ -151,19 +162,19 @@ def _card(state: AppState, ticket: TicketDTO) -> None:
             ui.element("div").style("flex:1")
             if ticket.spec.strip():
                 ui.icon("description").style(f"font-size:13px;color:{theme.FAINT}").tooltip(
-                    "Spécification disponible"
+                    t("board.spec_available")
                 )
             theme.role_chip(ticket.agent_role)
         ui.label(ticket.title).classes("card-title")
         with ui.element("div").classes("card-meta"):
             if ticket.status == "running":
-                theme.pill("actif", color=theme.WARNING, icon="bolt")
+                theme.pill(t("board.active"), color=theme.WARNING, icon="bolt")
             for parent in ticket.parents[:2]:
                 badge = ui.element("span").classes("dep-badge")
                 with badge:
                     ui.icon("trending_flat").style(f"font-size:11px;color:{theme.FAINT}")
                     ui.label(parent.code)
-                badge.tooltip(f"Dépend de {parent.code} — {parent.title}")
+                badge.tooltip(t("board.depends_on", code=parent.code, title=parent.title))
             if len(ticket.parents) > 2:
                 ui.label(f"+{len(ticket.parents) - 2}").classes("dep-badge")
             for child in ticket.children[:1]:
@@ -171,15 +182,15 @@ def _card(state: AppState, ticket: TicketDTO) -> None:
                 with downstream:
                     ui.label(child.code)
                     ui.icon("east").style(f"font-size:11px;color:{theme.FAINT}")
-                downstream.tooltip(f"Débloque {child.code} — {child.title}")
+                downstream.tooltip(t("board.unblocks", code=child.code, title=child.title))
             if len(ticket.children) > 1:
                 ui.label(f"+{len(ticket.children) - 1}").classes("dep-badge")
             if ticket.blocked and ticket.parents:
                 blocked = ui.element("span").classes("dep-badge blocked-badge")
                 with blocked:
                     ui.icon("lock").style("font-size:10px")
-                    ui.label("bloqué")
-                blocked.tooltip("En attente de la fin des tickets parents")
+                    ui.label(t("board.blocked"))
+                blocked.tooltip(t("board.blocked_tooltip"))
             if ticket.changed_files:
                 files = ui.element("span").classes("dep-badge")
                 with files:
@@ -188,6 +199,10 @@ def _card(state: AppState, ticket: TicketDTO) -> None:
                 files.tooltip(", ".join(ticket.changed_files[:8]))
     card.on("click", lambda _event, tid=ticket.id: state.select(tid))
     card.tooltip(
-        f"{ticket.title}\n{len(ticket.parents)} dépendance(s) · "
-        f"{len(ticket.children)} ticket(s) enfant(s)"
+        t(
+            "board.card_tooltip",
+            title=ticket.title,
+            deps=len(ticket.parents),
+            children=len(ticket.children),
+        )
     )

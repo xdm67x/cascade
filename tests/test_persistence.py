@@ -6,9 +6,11 @@ import asyncio
 from pathlib import Path
 
 import pytest
+import pytest_asyncio
 
 from config import config_manager
 from core.database import Database
+from core.models import ProjectDTO
 from core.orchestrator import Orchestrator
 
 
@@ -17,12 +19,26 @@ def database(tmp_path: Path) -> Database:
     return Database(tmp_path / "test.db")
 
 
-@pytest.mark.asyncio
-async def test_crud_and_dependency_cycle_refusal(database: Database) -> None:
+@pytest_asyncio.fixture()
+async def project(database: Database, tmp_path: Path) -> ProjectDTO:
     await database.init(seed=False)
-    first = await database.create_ticket(title="Cache Redis", agent_role="coder", status="ready")
-    second = await database.create_ticket(title="Tests du cache", agent_role="coder", status="ready")
-    third = await database.create_ticket(title="Docs", agent_role="architect", status="ready")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    return await database.create_project(name="Casc", path=repo, init_git=True)
+
+
+@pytest.mark.asyncio
+async def test_crud_and_dependency_cycle_refusal(database: Database, project: ProjectDTO) -> None:
+    first = await database.create_ticket(
+        title="Cache Redis", agent_role="coder", status="ready", project_id=project.id
+    )
+    second = await database.create_ticket(
+        title="Tests du cache", agent_role="coder", status="ready", project_id=project.id
+    )
+    third = await database.create_ticket(
+        title="Docs", agent_role="architect", status="ready", project_id=project.id
+    )
 
     ok, _ = await database.set_dependencies(second.id, [first.id])
     assert ok
@@ -56,23 +72,21 @@ async def test_crud_and_dependency_cycle_refusal(database: Database) -> None:
 
 
 @pytest.mark.asyncio
-async def test_dry_run_flow_executes_cascade_in_order(database: Database, tmp_path: Path) -> None:
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    (workspace / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
-    (workspace / "src").mkdir()
-    (workspace / "src" / "app.py").write_text("print('hi')\n", encoding="utf-8")
-    config_manager.update(
-        workspace_path=str(workspace), dry_run=True, auto_validate=True, max_parallel=3
-    )
+async def test_dry_run_flow_executes_cascade_in_order(
+    database: Database, project: ProjectDTO
+) -> None:
+    config_manager.update(dry_run=True, auto_validate=True, max_parallel=3)
 
-    await database.init(seed=False)
-    parent = await database.create_ticket(title="Mettre en place un cache Redis", status="ready")
-    child = await database.create_ticket(title="Tests d'intégration du cache", status="ready")
+    parent = await database.create_ticket(
+        title="Mettre en place un cache Redis", status="ready", project_id=project.id
+    )
+    child = await database.create_ticket(
+        title="Tests d'intégration du cache", status="ready", project_id=project.id
+    )
     await database.set_dependencies(child.id, [parent.id])
 
     flow = Orchestrator(database)
-    ok, _ = await flow.start_flow()
+    ok, _ = await flow.start_flow(project.id)
     assert ok
     for _ in range(200):
         if not flow.running:
@@ -95,11 +109,10 @@ async def test_dry_run_flow_executes_cascade_in_order(database: Database, tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_flow_refuses_cycle(database: Database, tmp_path: Path) -> None:
-    config_manager.update(workspace_path=str(tmp_path), dry_run=True)
-    await database.init(seed=False)
-    first = await database.create_ticket(title="A", status="ready")
-    second = await database.create_ticket(title="B", status="ready")
+async def test_flow_refuses_cycle(database: Database, project: ProjectDTO) -> None:
+    config_manager.update(dry_run=True)
+    first = await database.create_ticket(title="A", status="ready", project_id=project.id)
+    second = await database.create_ticket(title="B", status="ready", project_id=project.id)
     from core.models import Dependency
 
     async with database.session() as session:
@@ -111,17 +124,18 @@ async def test_flow_refuses_cycle(database: Database, tmp_path: Path) -> None:
         )
         await session.commit()
     flow = Orchestrator(database)
-    ok, message = await flow.start_flow()
+    ok, message = await flow.start_flow(project.id)
     assert ok is False
     assert "Cycle" in message
     await database.dispose()
 
 
 @pytest.mark.asyncio
-async def test_generate_spec_and_validate(database: Database, tmp_path: Path) -> None:
-    config_manager.update(workspace_path=str(tmp_path), dry_run=True)
-    await database.init(seed=False)
-    ticket = await database.create_ticket(title="Observabilité Prometheus", status="backlog")
+async def test_generate_spec_and_validate(database: Database, project: ProjectDTO) -> None:
+    config_manager.update(dry_run=True)
+    ticket = await database.create_ticket(
+        title="Observabilité Prometheus", status="backlog", project_id=project.id
+    )
     flow = Orchestrator(database)
     result = await flow.generate_spec(ticket.id)
     assert result is not None and result.success
