@@ -181,6 +181,12 @@ keeps the render loop independent from the agents and avoids cross-thread UI acc
 `{placeholders}` allowed). They are parsed once, at first use, from the bytes embedded in the
 binary. Both catalogs must define the same keys (tested).
 
+**Phases.** The four phases of a flow are named by the `phase.*` keys, reached through
+`Role::phase_label_key()` (Orchestrator → Planning, Architect → Architecture, Implementer →
+Implementation, Reviewer → Review). `Role::as_str()` stays the persisted identifier
+(`orchestrator`, `implementer`, …): the UI and the harness errors only ever display the
+translated phase label, so both surfaces name the same phase identically in FR and EN.
+
 ---
 
 ## Tests
