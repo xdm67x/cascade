@@ -199,6 +199,23 @@ bacon.toml                      check / test / clippy / run jobs
 `db.signature()` plus the orchestrator snapshot every 350 ms and reloads what changed. This
 keeps the render loop independent from the agents and avoids cross-thread UI access.
 
+**Ticket codes are monotone.** `next_ticket_number` (`db.rs`) allocates `KEY-N` from the
+`ticket_sequences` table, keyed by the project **key** and deliberately not linked to
+`projects` by a foreign key: deleting a project must not resurrect numbers whose
+`cascade/<code>` branches still exist in git, so a project recreated with the same key keeps
+counting where the old one stopped. The allocated number is
+`max(persisted counter, highest code in use) + 1`, then bumped past any code that still exists:
+a database written before the table existed is seeded from its own codes, and a hand-imported
+gap is handled. Gaps are allowed (a failed `INSERT` burns its number); reuse never is.
+
+**Deleting a ticket deletes its worktree first.** `delete_ticket` calls
+`worktrees::remove_ticket_worktree` before touching any row, without holding the database
+mutex (a `git worktree remove` must not freeze the poller; the worktree lock serialises it
+against `ensure_worktree`). A git refusal returns `DbError` built from the
+`error.ticket_delete_worktree` catalog entry and leaves the ticket, its dependencies and its
+logs intact, so the UI can show the error and the user can retry. The `cascade/<code>` branch
+always survives, and a ticket without a resolvable project is removed from the database only.
+
 **Translations** live in `crates/cascade-core/locales/{en,fr}.yml` (flat `key: text` maps,
 `{placeholders}` allowed). They are parsed once, at first use, from the bytes embedded in the
 binary. Both catalogs must define the same keys (tested).
@@ -219,7 +236,9 @@ cargo test --workspace
 
 Covered: dependency algorithms (cycles, order, waves, ready/blocked sets), SQLite CRUD and
 multi-project isolation (codes, stats, cross-project dependencies refused, legacy
-`ready`/`spec`/`coder` migration), project deletion (SQL cascade, active-project repointing,
+`ready`/`spec`/`coder` migration), monotone ticket numbering (deleted codes never reissued,
+seeding from existing codes, per-project independence), ticket deletion (worktree removal,
+branch kept, refused git removal rolled back), project deletion (SQL cascade, active-project repointing,
 worktree cleanup, flow tracking), per-ticket worktree creation/reuse, translations (catalog
 parity, interpolation, status labels), agent tools sandboxing, the planner (JSON plan parsing,
 forward dependencies refused, dry-run split and dependency links persisted as backlog tickets),
