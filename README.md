@@ -55,6 +55,12 @@ architecture, `Role::Implementer` → implementation, `Role::Reviewer` → revie
 are forwarded verbatim to the CLI (as `--model <value>`, or as `{model}` in a custom
 command) and are never validated against `Harness::model_suggestions`.
 
+That whole path — persisted config → `model_for` → command line → real process — is pinned by
+the integration suite `crates/cascade-core/tests/agent_models.rs`: it drives a `Custom` harness
+running `echo`, so it proves the behaviour on a machine where no agent CLI is installed, and it
+also checks that a phase without a model fails with its phase name instead of borrowing another
+phase's model.
+
 On first launch, a demo project (`~/.cascade/demo-project`, a git repository created
 automatically) and four linked tickets are created so you can try the flow immediately.
 
