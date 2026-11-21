@@ -54,7 +54,9 @@ automatically) and four linked tickets are created so you can try the flow immed
 
 0. **Project selector** (header) — add a git repository (name, ticket prefix, folder,
    optional worktree root). The board, the DAG and the flow are always scoped to the active
-   project.
+   project. The same menu can **delete the active project**: its tickets, dependencies and
+   logs are removed from the database, and optionally its worktrees (the git repository is
+   never modified and the `cascade/*` branches are kept, so no ticket work is lost).
 1. **+ New ticket** — title, raw intent, target agent (`Spec`, `Architect`, `Coder`, `Reviewer`).
    The ticket code uses the project prefix (`API-1`, `WEB-2`…).
 2. Open the card → **✨ Generate Spec (Agent)**: the agent inspects the repository and writes
@@ -160,11 +162,12 @@ cargo test --workspace
 ```
 
 Covered: DAG algorithms (cycles, order, waves, critical path, graph layout), SQLite CRUD and
-multi-project isolation (codes, stats, cross-project dependencies refused), per-ticket
-worktree creation/reuse, translations (catalog parity, interpolation, status labels), agent
-tools sandboxing (path escape, `.git`, blocklist), dry-run spec/dev agents, and a full
-end-to-end dry-run flow asserting that two linked tickets reach `Done` in their own worktrees
-and leave agent logs.
+multi-project isolation (codes, stats, cross-project dependencies refused), project deletion
+(SQL cascade onto tickets/dependencies/logs, active-project repointing, worktree cleanup,
+flow tracking), per-ticket worktree creation/reuse, translations (catalog parity,
+interpolation, status labels), agent tools sandboxing (path escape, `.git`, blocklist),
+dry-run spec/dev agents, and a full end-to-end dry-run flow asserting that two linked tickets
+reach `Done` in their own worktrees and leave agent logs.
 
 ---
 

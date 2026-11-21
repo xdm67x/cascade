@@ -8,6 +8,7 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
 use cascade_core::config::{AppPaths, ConfigManager};
@@ -42,6 +43,7 @@ pub enum Modal {
     NewProject,
     Settings,
     ConfirmDelete(i64),
+    ConfirmDeleteProject(i64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -127,6 +129,9 @@ pub struct Cascade {
     pub new_project: NewProjectForm,
     pub settings: SettingsForm,
     settings_loaded: bool,
+
+    /// Switch state of the "delete project" confirmation modal.
+    pub delete_project_worktrees: bool,
 }
 
 impl Cascade {
@@ -170,6 +175,7 @@ impl Cascade {
             new_project: NewProjectForm::new(window, cx),
             settings: SettingsForm::new(window, cx),
             settings_loaded: false,
+            delete_project_worktrees: false,
         };
         app.reload();
         app.apply_debug_view();
@@ -311,10 +317,7 @@ impl Cascade {
         };
         if let Ok(entries) = self.db.logs(ticket_id, self.log_cursor, 400) {
             if !entries.is_empty() {
-                self.log_cursor = entries
-                    .last()
-                    .map(|entry| entry.id)
-                    .unwrap_or(self.log_cursor);
+                self.log_cursor = entries.last().map(|entry| entry.id).unwrap_or(0);
                 self.logs.extend(entries);
                 if self.logs.len() > 1200 {
                     let excess = self.logs.len() - 1200;
@@ -465,18 +468,93 @@ impl Cascade {
         );
     }
 
+    /// Open the delete-project confirmation, refusing when agents are busy on
+    /// the project (flow running on it, or an individual run on one of its
+    /// tickets).
+    pub fn request_delete_project(&mut self, project_id: i64, cx: &mut Context<Self>) {
+        let language = self.language();
+        let flow = self.orchestrator.snapshot();
+        let busy = (flow.running && self.orchestrator.flow_project_id() == Some(project_id))
+            || self
+                .tickets
+                .iter()
+                .any(|ticket| ticket.project_id == Some(project_id) && flow.active.contains(&ticket.id));
+        if busy {
+            self.toast(
+                t(language, "project.delete_running", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        self.delete_project_worktrees = false;
+        self.open_modal(Modal::ConfirmDeleteProject(project_id), cx);
+    }
+
+    /// Delete the active project after confirmation: tickets, dependencies and
+    /// logs go with it (SQL cascade), worktrees optionally, and the active
+    /// project falls back to the first remaining one.
+    pub fn delete_project(&mut self, project_id: i64, remove_worktrees: bool, cx: &mut Context<Self>) {
+        let language = self.language();
+        // Re-check the guard: the flow state may have changed since the modal
+        // was opened.
+        let flow = self.orchestrator.snapshot();
+        let busy = (flow.running && self.orchestrator.flow_project_id() == Some(project_id))
+            || self
+                .tickets
+                .iter()
+                .any(|ticket| ticket.project_id == Some(project_id) && flow.active.contains(&ticket.id));
+        if busy {
+            self.close_modal(cx);
+            self.toast(
+                t(language, "project.delete_running", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        let name = self
+            .db
+            .get_project(project_id)
+            .ok()
+            .flatten()
+            .map(|project| project.name)
+            .unwrap_or_default();
+        match self.db.delete_project(project_id, remove_worktrees) {
+            Ok(true) => {
+                self.selected = None;
+                self.drawer_form_ticket = None;
+                self.reload();
+                self.close_modal(cx);
+                self.toast(
+                    t(language, "project.deleted", &[("name", &name)]),
+                    ToastKind::Positive,
+                    cx,
+                );
+            }
+            Ok(false) => self.close_modal(cx),
+            Err(error) => self.toast(error.to_string(), ToastKind::Negative, cx),
+        }
+    }
+
     pub fn save_ticket(&mut self, cx: &mut Context<Self>) -> bool {
         let language = self.language();
         let Some(ticket_id) = self.selected else {
             return false;
         };
-        let title = self.drawer_title.read(cx).value().to_string();
-        let intent = self.drawer_intent.read(cx).value().to_string();
-        let spec = self.drawer_spec.read(cx).value().to_string();
+        let title = self.drawer_title.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            self.toast(
+                t(language, "state.title_required", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return false;
+        }
         let patch = TicketPatch {
-            title: Some(title.trim().to_string()),
-            intent: Some(intent),
-            spec: Some(spec),
+            title: Some(title),
+            intent: Some(self.drawer_intent.read(cx).value().to_string()),
+            spec: Some(self.drawer_spec.read(cx).value().to_string()),
             ..Default::default()
         };
         match self.db.update_ticket(ticket_id, &patch) {
@@ -724,7 +802,8 @@ impl Cascade {
         .dropdown_menu({
             let projects = projects.clone();
             let view = cx.entity().downgrade();
-            let manage_label = t(Language::Fr, "header.manage_projects", &[]);
+            let manage_label = t(language, "header.manage_projects", &[]);
+            let delete_label = t(language, "project.delete", &[]);
             move |menu, _window, _cx| {
                 let mut menu = menu.min_w(px(260.0));
                 for project in projects.iter() {
@@ -739,6 +818,16 @@ impl Cascade {
                     ));
                 }
                 menu = menu.separator();
+                if let Some(id) = active_id {
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(delete_label.clone()).on_click(
+                        move |_, _window, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.request_delete_project(id, cx);
+                            });
+                        },
+                    ));
+                }
                 let view = view.clone();
                 menu.item(PopupMenuItem::new(manage_label.clone()).on_click(
                     move |_, _window, cx: &mut App| {
@@ -925,6 +1014,11 @@ impl Cascade {
                 640.0,
             ),
             Modal::ConfirmDelete(_) => (self.tr("drawer.delete_title"), String::new(), 430.0),
+            Modal::ConfirmDeleteProject(_) => (
+                self.tr("project.delete_title"),
+                String::new(),
+                460.0,
+            ),
         };
         let body: AnyElement = match modal {
             Modal::NewTicket => self.new_ticket_body(cx),
@@ -941,6 +1035,47 @@ impl Cascade {
                     th::MUTED,
                 )
                 .into_any_element()
+            }
+            Modal::ConfirmDeleteProject(project_id) => {
+                let language = self.language();
+                // The project may have disappeared while the modal was open
+                // (concurrent poll): close silently instead of showing zeros.
+                let Some(project) = self.db.get_project(project_id).ok().flatten() else {
+                    self.close_modal(cx);
+                    return None;
+                };
+                let name = project.name.clone();
+                let key = project.key.clone();
+                let count = project.ticket_count.to_string();
+                let worktrees = self.delete_project_worktrees;
+                let body_text = t(
+                    language,
+                    "project.delete_body",
+                    &[("name", &name), ("key", &key), ("count", &count)],
+                );
+                let hint = t(language, "project.delete_hint", &[("key", &key)]);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(crate::widgets::body(body_text, 12.5, th::MUTED))
+                    .child(
+                        Switch::new("delete-project-worktrees")
+                            .checked(worktrees)
+                            .label(t(language, "project.delete_worktrees", &[]))
+                            .color(rgb(th::ACCENT))
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.delete_project_worktrees = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(th::FAINT))
+                            .child(hint),
+                    )
+                    .into_any_element()
             }
         };
 
@@ -1070,6 +1205,21 @@ impl Cascade {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_modal(cx);
                         this.delete_ticket(id, cx);
+                    })),
+                )
+            }
+            Modal::ConfirmDeleteProject(project_id) => {
+                let id = *project_id;
+                let remove_worktrees = self.delete_project_worktrees;
+                footer.child(
+                    danger_button(
+                        "modal-delete-project",
+                        t(language, "common.delete", &[]),
+                        Some(IconName::Trash),
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.delete_project(id, remove_worktrees, cx);
                     })),
                 )
             }

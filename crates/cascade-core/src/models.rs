@@ -251,6 +251,8 @@ pub struct FlowState {
     pub running: bool,
     pub stopping: bool,
     pub active: Vec<i64>,
+    /// Project the current flow targets (`None` when no flow is running).
+    pub project_id: Option<i64>,
     pub message: String,
 }
 
