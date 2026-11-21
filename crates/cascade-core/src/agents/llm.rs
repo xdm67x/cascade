@@ -9,9 +9,10 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::config::{AppConfig, Provider};
-use crate::i18n::t;
+use crate::i18n::{t, Language};
 use crate::models::Role;
 
+use super::loop_watch::{step_signature, LoopWatcher};
 use super::tools::{tool_schemas, AgentContext, WorkspaceTools};
 use super::{
     extract_summary, initial_prompt, strip_fence, system_prompt, tool_names, AgentResult, Emit,
@@ -19,6 +20,77 @@ use super::{
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_TOOL_OUTPUT: usize = 6000;
+/// Absolute safety net when the step limit is disabled (`max_steps == 0`).
+const HARD_STEP_CAP: u32 = 500;
+
+/// Effective step cap: the configured one, with `0` meaning "no limit" — the
+/// hard cap and the loop guard then decide when to stop.
+fn step_cap(config: &AppConfig) -> u32 {
+    if config.max_steps == 0 {
+        HARD_STEP_CAP
+    } else {
+        config.max_steps.min(HARD_STEP_CAP)
+    }
+}
+
+/// Step banner: with a limit the total is shown, unlimited runs only show the
+/// current step number (showing `/ 0` would be nonsense).
+fn emit_step(language: Language, config: &AppConfig, step: u32, emit: Emit<'_>) {
+    if config.max_steps > 0 {
+        emit(
+            "step",
+            &t(
+                language,
+                "agent.step",
+                &[
+                    ("step", &step.to_string()),
+                    ("total", &config.max_steps.to_string()),
+                ],
+            ),
+        );
+    } else {
+        emit(
+            "step",
+            &t(language, "agent.step_open", &[("step", &step.to_string())]),
+        );
+    }
+}
+
+fn limit_result(
+    language: Language,
+    cap: u32,
+    last_text: String,
+    changed_files: Vec<String>,
+    emit: Emit<'_>,
+) -> AgentResult {
+    emit(
+        "warn",
+        &t(language, "agent.limit", &[("count", &cap.to_string())]),
+    );
+    AgentResult {
+        success: false,
+        summary: last_text,
+        changed_files,
+        error: Some(t(language, "agent.limit_error", &[])),
+    }
+}
+
+/// Same failure path as a step limit: partial work is kept visible and the
+/// orchestrator moves the ticket to Review.
+fn loop_result(
+    language: Language,
+    last_text: String,
+    changed_files: Vec<String>,
+    emit: Emit<'_>,
+) -> AgentResult {
+    emit("warn", &t(language, "agent.loop_detected", &[]));
+    AgentResult {
+        success: false,
+        summary: last_text,
+        changed_files,
+        error: Some(t(language, "agent.loop_error", &[])),
+    }
+}
 
 pub fn run_with_llm(
     role: Role,
@@ -112,19 +184,16 @@ fn openai_loop(
     ];
     let mut tools = WorkspaceTools::new(&context.workspace, config.shell_timeout, language);
     let mut last_text = String::new();
+    let cap = step_cap(config);
+    let mut watcher = LoopWatcher::new();
+    let mut step = 0u32;
 
-    for step in 1..=config.max_steps {
-        emit(
-            "step",
-            &t(
-                language,
-                "agent.step",
-                &[
-                    ("step", &step.to_string()),
-                    ("total", &config.max_steps.to_string()),
-                ],
-            ),
-        );
+    loop {
+        step += 1;
+        if step > cap {
+            return limit_result(language, cap, last_text, tools.changed_files, emit);
+        }
+        emit_step(language, config, step, emit);
         let mut body = json!({
             "model": request_model(config),
             "messages": messages,
@@ -199,11 +268,16 @@ fn openai_loop(
             emit("success", &t(language, "agent.final", &[]));
             return finish(role, content);
         }
+        // The assistant message below consumes `content`; the loop guard still
+        // needs it to describe the step.
+        let step_content = content.clone();
         messages.push(json!({
             "role": "assistant",
             "content": content,
             "tool_calls": tool_calls,
         }));
+        let mut step_calls: Vec<(String, String)> = Vec::new();
+        let mut step_outputs: Vec<String> = Vec::new();
         for call in tool_calls {
             let name = call
                 .pointer("/function/name")
@@ -220,6 +294,7 @@ fn openai_loop(
                 .and_then(|value| value.as_str())
                 .unwrap_or("call")
                 .to_string();
+            step_calls.push((name.clone(), arguments.clone()));
             emit("tool", &format!("→ {name}({})", truncate(&arguments, 260)));
             let parsed: Value = serde_json::from_str(&arguments).unwrap_or_else(|_| json!({}));
             let outcome = tools.dispatch(&name, &parsed);
@@ -227,6 +302,7 @@ fn openai_loop(
                 if outcome.ok { "tool" } else { "error" },
                 &truncate(&outcome.output, 900),
             );
+            step_outputs.push(outcome.output.clone());
             messages.push(json!({
                 "role": "tool",
                 "tool_call_id": id,
@@ -234,20 +310,10 @@ fn openai_loop(
                 "content": truncate(&outcome.output, MAX_TOOL_OUTPUT),
             }));
         }
-    }
-    emit(
-        "warn",
-        &t(
-            language,
-            "agent.limit",
-            &[("count", &config.max_steps.to_string())],
-        ),
-    );
-    AgentResult {
-        success: false,
-        summary: last_text,
-        changed_files: tools.changed_files,
-        error: Some(t(language, "agent.limit_error", &[])),
+        let signature = step_signature(&step_content, &step_calls, &step_outputs);
+        if watcher.observe(&signature) {
+            return loop_result(language, last_text, tools.changed_files, emit);
+        }
     }
 }
 
@@ -299,19 +365,16 @@ fn anthropic_loop(
     })];
     let mut tools = WorkspaceTools::new(&context.workspace, config.shell_timeout, language);
     let mut last_text = String::new();
+    let cap = step_cap(config);
+    let mut watcher = LoopWatcher::new();
+    let mut step = 0u32;
 
-    for step in 1..=config.max_steps {
-        emit(
-            "step",
-            &t(
-                language,
-                "agent.step",
-                &[
-                    ("step", &step.to_string()),
-                    ("total", &config.max_steps.to_string()),
-                ],
-            ),
-        );
+    loop {
+        step += 1;
+        if step > cap {
+            return limit_result(language, cap, last_text, tools.changed_files, emit);
+        }
+        emit_step(language, config, step, emit);
         let mut body = json!({
             "model": request_model(config),
             "max_tokens": 4096,
@@ -376,16 +439,18 @@ fn anthropic_loop(
         }
         messages.push(json!({"role": "assistant", "content": blocks}));
         let mut results: Vec<Value> = Vec::new();
+        let mut step_calls: Vec<(String, String)> = Vec::new();
+        let mut step_outputs: Vec<String> = Vec::new();
         for (id, name, input) in tool_uses {
-            emit(
-                "tool",
-                &format!("→ {name}({})", truncate(&input.to_string(), 260)),
-            );
+            let arguments = input.to_string();
+            step_calls.push((name.clone(), arguments.clone()));
+            emit("tool", &format!("→ {name}({})", truncate(&arguments, 260)));
             let outcome = tools.dispatch(&name, &input);
             emit(
                 if outcome.ok { "tool" } else { "error" },
                 &truncate(&outcome.output, 900),
             );
+            step_outputs.push(outcome.output.clone());
             results.push(json!({
                 "type": "tool_result",
                 "tool_use_id": id,
@@ -394,20 +459,10 @@ fn anthropic_loop(
             }));
         }
         messages.push(json!({"role": "user", "content": results}));
-    }
-    emit(
-        "warn",
-        &t(
-            language,
-            "agent.limit",
-            &[("count", &config.max_steps.to_string())],
-        ),
-    );
-    AgentResult {
-        success: false,
-        summary: last_text,
-        changed_files: tools.changed_files,
-        error: Some(t(language, "agent.limit_error", &[])),
+        let signature = step_signature(&text, &step_calls, &step_outputs);
+        if watcher.observe(&signature) {
+            return loop_result(language, last_text, tools.changed_files, emit);
+        }
     }
 }
 
@@ -439,5 +494,18 @@ mod tests {
         config.model = "gpt-5.1".into();
         config.provider = Provider::Openai;
         assert_eq!(request_model(&config), "gpt-5.1");
+    }
+
+    #[test]
+    fn zero_means_unlimited_up_to_the_hard_cap() {
+        let mut config = AppConfig {
+            max_steps: 0,
+            ..AppConfig::default()
+        };
+        assert_eq!(step_cap(&config), HARD_STEP_CAP);
+        config.max_steps = 14;
+        assert_eq!(step_cap(&config), 14);
+        config.max_steps = 10_000;
+        assert_eq!(step_cap(&config), HARD_STEP_CAP);
     }
 }

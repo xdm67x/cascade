@@ -79,7 +79,7 @@ impl SettingsForm {
             api_key: cx.new(|cx| InputState::new(window, cx)),
             api_base: cx.new(|cx| InputState::new(window, cx)),
             parallel: cx.new(|cx| InputState::new(window, cx).default_value("3")),
-            steps: cx.new(|cx| InputState::new(window, cx).default_value("14")),
+            steps: cx.new(|cx| InputState::new(window, cx).default_value("0")),
             temperature: cx.new(|cx| InputState::new(window, cx).default_value("0.2")),
             dry_run: config.dry_run,
             auto_validate: config.auto_validate,
@@ -564,6 +564,12 @@ impl Cascade {
             )
             .child(
                 div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(th::FAINT))
+                    .child(self.tr("settings.steps_hint")),
+            )
+            .child(
+                div()
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -626,8 +632,8 @@ impl Cascade {
             .value()
             .trim()
             .parse::<u32>()
-            .unwrap_or(14)
-            .clamp(1, 60);
+            .unwrap_or(0)
+            .clamp(0, 1_000);
         let temperature = self
             .settings
             .temperature

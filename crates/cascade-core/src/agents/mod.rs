@@ -6,6 +6,7 @@
 //! [`AgentResult`] persisted by the caller.
 
 pub mod llm;
+pub mod loop_watch;
 pub mod tools;
 
 use std::path::Path;
@@ -16,6 +17,7 @@ use crate::config::AppConfig;
 use crate::i18n::{t, Language};
 use crate::models::Role;
 
+pub use loop_watch::{step_signature, LoopWatcher};
 pub use tools::{AgentContext, ParentContext, WorkspaceTools};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

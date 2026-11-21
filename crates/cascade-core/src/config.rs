@@ -152,11 +152,23 @@ pub struct AppConfig {
     pub api_key: String,
     pub api_base: String,
     pub temperature: f32,
+    /// Steps allowed per agent run: `0` = no step limit (loop detection takes
+    /// over), `>= 1` = hard limit for that many steps.
     pub max_steps: u32,
     pub max_parallel: u32,
     pub shell_timeout: u64,
     pub dry_run: bool,
     pub auto_validate: bool,
+    /// Schema version of the persisted config. Missing on legacy files (1);
+    /// `write_config` always stores 2.
+    #[serde(default = "legacy_config_version")]
+    pub config_version: u32,
+}
+
+/// Configs written before the versioned schema report 1 when the field is
+/// absent, which triggers the one-shot migration in `read_config`.
+fn legacy_config_version() -> u32 {
+    1
 }
 
 impl Default for AppConfig {
@@ -172,11 +184,15 @@ impl Default for AppConfig {
             api_key: String::new(),
             api_base: String::new(),
             temperature: 0.2,
-            max_steps: 14,
+            // 0 = no step limit; the agent's loop guard stops runaway runs.
+            max_steps: 0,
             max_parallel: 3,
             shell_timeout: 120,
-            dry_run: true,
+            // Real LLM as soon as credentials exist; `effective_dry_run()`
+            // keeps simulating keyless installs.
+            dry_run: false,
             auto_validate: true,
+            config_version: 2,
         }
     }
 }
@@ -303,6 +319,18 @@ impl ConfigManager {
 fn read_config(path: &Path) -> Option<AppConfig> {
     let text = fs::read_to_string(path).ok()?;
     let mut parsed: AppConfig = serde_json::from_str(&text).ok()?;
+    if parsed.config_version < 2 {
+        // One-shot migration (v1 -> v2): with credentials configured the real
+        // provider is now the default; the historical `dry_run: true` default
+        // only made sense for keyless installs. Later explicit re-enabling
+        // persists because the version is bumped.
+        let has_credentials =
+            parsed.provider == Provider::Ollama || !parsed.api_key.trim().is_empty();
+        if parsed.dry_run && has_credentials {
+            parsed.dry_run = false;
+        }
+        parsed.config_version = 2;
+    }
     if parsed.model.trim().is_empty() {
         parsed.model = parsed.provider.default_model().to_string();
     }
@@ -376,6 +404,57 @@ mod tests {
     fn unknown_language_falls_back_to_french() {
         let config: AppConfig = serde_json::from_str(r#"{"language":"de"}"#).unwrap_or_default();
         assert_eq!(config.language, Language::Fr);
+    }
+
+    #[test]
+    fn legacy_keyed_config_migrates_out_of_dry_run() {
+        let dir = std::env::temp_dir().join(format!("cascade-mig-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        // v1 file: dry_run was the historical default even with a key set.
+        let home = AppPaths { home: dir.clone() };
+        fs::write(
+            home.config(),
+            r#"{"language":"en","provider":"openrouter","api_key":"sk-x","dry_run":true}"#,
+        )
+        .unwrap();
+        let manager = ConfigManager::load(&home);
+        assert!(
+            !manager.get().dry_run,
+            "a configured key must use the real LLM"
+        );
+        // Re-saving persists v2, so an explicit re-enable survives a reload.
+        manager.update(|config| config.dry_run = true);
+        let reloaded = ConfigManager::load(&home);
+        assert!(reloaded.get().dry_run);
+        // Keyless legacy installs keep the forced simulation default.
+        let keyless_home = AppPaths {
+            home: dir.join("keyless"),
+        };
+        fs::create_dir_all(&keyless_home.home).unwrap();
+        fs::write(keyless_home.config(), r#"{"language":"en","dry_run":true}"#).unwrap();
+        let keyless = ConfigManager::load(&keyless_home);
+        assert!(keyless.get().dry_run);
+        assert!(keyless.get().effective_dry_run());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn step_limit_defaults_to_unlimited() {
+        assert_eq!(AppConfig::default().max_steps, 0);
+        // A legacy file that predates the field keeps the unlimited default.
+        let config: AppConfig = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
+        assert_eq!(config.max_steps, 0);
+    }
+
+    #[test]
+    fn legacy_step_limit_is_kept() {
+        let dir = std::env::temp_dir().join(format!("cascade-steps-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let home = AppPaths { home: dir.clone() };
+        fs::write(home.config(), r#"{"language":"en","max_steps":14}"#).unwrap();
+        let manager = ConfigManager::load(&home);
+        assert_eq!(manager.get().max_steps, 14);
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
