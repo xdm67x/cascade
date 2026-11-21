@@ -90,6 +90,34 @@ impl Default for DagCamera {
     }
 }
 
+/// Outcome of comparing the spec stored in the database with the drawer's
+/// textarea (see [`spec_sync_decision`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SpecSync {
+    /// `db_spec == snapshot`: nothing to do, even if the user edited the field.
+    InSync,
+    /// The database changed and the field still holds the snapshot: adopt it.
+    Adopt(String),
+    /// The database changed but the user edited the field: keep the edits and
+    /// offer a manual reload.
+    Conflict,
+}
+
+/// Decides whether the spec textarea must be refreshed from the database.
+///
+/// Pure (no GPUI): `db_spec` is the ticket's spec as loaded from SQLite,
+/// `loaded` is the last value pushed into the textarea, and `current` is what
+/// the textarea holds right now. Local edits are never overwritten.
+fn spec_sync_decision(db_spec: &str, loaded: &str, current: &str) -> SpecSync {
+    if db_spec == loaded {
+        SpecSync::InSync
+    } else if current == loaded {
+        SpecSync::Adopt(db_spec.to_string())
+    } else {
+        SpecSync::Conflict
+    }
+}
+
 pub struct Cascade {
     pub db: Arc<Database>,
     pub orchestrator: Arc<Orchestrator>,
@@ -124,6 +152,13 @@ pub struct Cascade {
     pub drawer_intent: Entity<TextareaState>,
     pub drawer_spec: Entity<TextareaState>,
     pub drawer_form_ticket: Option<i64>,
+    /// Instantané de la dernière valeur poussée dans `drawer_spec`
+    /// (base de comparaison pour détecter « la base a changé » vs
+    /// « l'utilisateur a édité »).
+    drawer_loaded_spec: String,
+    /// Vrai quand la base contient une spec différente mais que des éditions
+    /// locales empêchent l'auto-remplacement.
+    pub(crate) spec_refresh_pending: bool,
 
     pub new_ticket: NewTicketForm,
     pub new_project: NewProjectForm,
@@ -171,6 +206,8 @@ impl Cascade {
             drawer_intent: cx.new(|cx| TextareaState::new(window, cx)),
             drawer_spec: cx.new(|cx| TextareaState::new(window, cx)),
             drawer_form_ticket: None,
+            drawer_loaded_spec: String::new(),
+            spec_refresh_pending: false,
             new_ticket: NewTicketForm::new(window, cx),
             new_project: NewProjectForm::new(window, cx),
             settings: SettingsForm::new(window, cx),
@@ -375,13 +412,58 @@ impl Cascade {
     }
 
     fn load_drawer_form(&mut self, ticket_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drawer_form_ticket == Some(ticket_id) {
-            return;
-        }
-        self.drawer_form_ticket = Some(ticket_id);
-        let Some(ticket) = self.ticket(ticket_id) else {
+        let Some(ticket) = self.ticket(ticket_id).cloned() else {
             return;
         };
+        if self.drawer_form_ticket != Some(ticket_id) {
+            // Selection changed: full load of the form.
+            self.drawer_form_ticket = Some(ticket_id);
+            let title = ticket.title.clone();
+            let intent = ticket.intent.clone();
+            let spec = ticket.spec.clone();
+            self.drawer_title
+                .update(cx, |state, cx| state.set_value(title, window, cx));
+            self.drawer_intent
+                .update(cx, |state, cx| state.set_value(intent, window, cx));
+            self.drawer_spec
+                .update(cx, |state, cx| state.set_value(spec, window, cx));
+            self.drawer_loaded_spec = ticket.spec;
+            self.spec_refresh_pending = false;
+        } else {
+            // Same ticket: the agent (or any external write) may have stored a
+            // new spec since the last frame.
+            self.sync_drawer_spec(&ticket, window, cx);
+        }
+    }
+
+    /// Refresh the spec textarea when the database holds a newer spec. Called
+    /// from the render path: it needs `&mut Window` for `set_value`, and the
+    /// frame was already scheduled by the poller, so no extra `cx.notify()`.
+    fn sync_drawer_spec(&mut self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.drawer_spec.read(cx).value().to_string();
+        match spec_sync_decision(&ticket.spec, &self.drawer_loaded_spec, &current) {
+            SpecSync::InSync => {
+                self.spec_refresh_pending = false;
+            }
+            SpecSync::Adopt(spec) => {
+                self.drawer_spec
+                    .update(cx, |state, cx| state.set_value(spec.clone(), window, cx));
+                self.drawer_loaded_spec = spec;
+                self.spec_refresh_pending = false;
+            }
+            SpecSync::Conflict => {
+                self.spec_refresh_pending = true;
+            }
+        }
+    }
+
+    /// Push the ticket as stored in the database back into the drawer form,
+    /// discarding local edits (target of the "Reload" button).
+    pub fn reload_drawer_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ticket) = self.selected_ticket().cloned() else {
+            return;
+        };
+        self.drawer_form_ticket = Some(ticket.id);
         let title = ticket.title.clone();
         let intent = ticket.intent.clone();
         let spec = ticket.spec.clone();
@@ -391,6 +473,10 @@ impl Cascade {
             .update(cx, |state, cx| state.set_value(intent, window, cx));
         self.drawer_spec
             .update(cx, |state, cx| state.set_value(spec, window, cx));
+        self.drawer_loaded_spec = ticket.spec;
+        self.spec_refresh_pending = false;
+        let message = t(self.language(), "drawer.form_reloaded", &[]);
+        self.toast(message, ToastKind::Info, cx);
     }
 
     pub fn switch_project(&mut self, project_id: i64, cx: &mut Context<Self>) {
@@ -475,10 +561,9 @@ impl Cascade {
         let language = self.language();
         let flow = self.orchestrator.snapshot();
         let busy = (flow.running && self.orchestrator.flow_project_id() == Some(project_id))
-            || self
-                .tickets
-                .iter()
-                .any(|ticket| ticket.project_id == Some(project_id) && flow.active.contains(&ticket.id));
+            || self.tickets.iter().any(|ticket| {
+                ticket.project_id == Some(project_id) && flow.active.contains(&ticket.id)
+            });
         if busy {
             self.toast(
                 t(language, "project.delete_running", &[]),
@@ -494,16 +579,20 @@ impl Cascade {
     /// Delete the active project after confirmation: tickets, dependencies and
     /// logs go with it (SQL cascade), worktrees optionally, and the active
     /// project falls back to the first remaining one.
-    pub fn delete_project(&mut self, project_id: i64, remove_worktrees: bool, cx: &mut Context<Self>) {
+    pub fn delete_project(
+        &mut self,
+        project_id: i64,
+        remove_worktrees: bool,
+        cx: &mut Context<Self>,
+    ) {
         let language = self.language();
         // Re-check the guard: the flow state may have changed since the modal
         // was opened.
         let flow = self.orchestrator.snapshot();
         let busy = (flow.running && self.orchestrator.flow_project_id() == Some(project_id))
-            || self
-                .tickets
-                .iter()
-                .any(|ticket| ticket.project_id == Some(project_id) && flow.active.contains(&ticket.id));
+            || self.tickets.iter().any(|ticket| {
+                ticket.project_id == Some(project_id) && flow.active.contains(&ticket.id)
+            });
         if busy {
             self.close_modal(cx);
             self.toast(
@@ -551,14 +640,19 @@ impl Cascade {
             );
             return false;
         }
+        let spec = self.drawer_spec.read(cx).value().to_string();
         let patch = TicketPatch {
             title: Some(title),
             intent: Some(self.drawer_intent.read(cx).value().to_string()),
-            spec: Some(self.drawer_spec.read(cx).value().to_string()),
+            spec: Some(spec.clone()),
             ..Default::default()
         };
         match self.db.update_ticket(ticket_id, &patch) {
             Ok(_) => {
+                // The form now mirrors the database: keep the snapshot in step
+                // so the next frames do not flag a spurious refresh.
+                self.drawer_loaded_spec = spec;
+                self.spec_refresh_pending = false;
                 self.reload_board();
                 self.toast(
                     t(language, "drawer.ticket_saved", &[]),
@@ -1039,11 +1133,9 @@ impl Cascade {
                 640.0,
             ),
             Modal::ConfirmDelete(_) => (self.tr("drawer.delete_title"), String::new(), 430.0),
-            Modal::ConfirmDeleteProject(_) => (
-                self.tr("project.delete_title"),
-                String::new(),
-                460.0,
-            ),
+            Modal::ConfirmDeleteProject(_) => {
+                (self.tr("project.delete_title"), String::new(), 460.0)
+            }
         };
         let body: AnyElement = match modal {
             Modal::NewTicket => self.new_ticket_body(cx),
@@ -1346,5 +1438,45 @@ impl Render for Cascade {
             root = root.child(toast);
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{spec_sync_decision, SpecSync};
+
+    #[test]
+    fn spec_sync_adopts_db_when_field_is_untouched() {
+        assert_eq!(
+            spec_sync_decision("new", "old", "old"),
+            SpecSync::Adopt("new".to_string())
+        );
+    }
+
+    #[test]
+    fn spec_sync_keeps_local_edits() {
+        assert_eq!(
+            spec_sync_decision("new", "old", "édité"),
+            SpecSync::Conflict
+        );
+    }
+
+    #[test]
+    fn spec_sync_is_noop_when_db_unchanged() {
+        assert_eq!(spec_sync_decision("old", "old", "old"), SpecSync::InSync);
+        assert_eq!(spec_sync_decision("old", "old", "édité"), SpecSync::InSync);
+    }
+
+    #[test]
+    fn spec_sync_handles_empty_specs() {
+        // Empty on both sides: nothing to do.
+        assert_eq!(spec_sync_decision("", "", ""), SpecSync::InSync);
+        // First generation: the field is still empty and untouched.
+        assert_eq!(
+            spec_sync_decision("generated", "", ""),
+            SpecSync::Adopt("generated".to_string())
+        );
+        // Local draft while the database did not change: keep it silently.
+        assert_eq!(spec_sync_decision("", "", "draft"), SpecSync::InSync);
     }
 }

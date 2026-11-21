@@ -99,13 +99,7 @@ fn delete_project_removes_registered_worktrees() {
     std::fs::create_dir_all(&repo).unwrap();
     worktrees::init_repository(&repo, Language::En).unwrap();
     let project = db
-        .create_project(
-            "Alpha",
-            &repo.display().to_string(),
-            Some("P1"),
-            false,
-            "",
-        )
+        .create_project("Alpha", &repo.display().to_string(), Some("P1"), false, "")
         .unwrap();
     let info = worktrees::ensure_worktree(&project, &paths, "P1-1", None, Language::En).unwrap();
     assert!(info.path.join(".git").is_file());
@@ -150,7 +144,10 @@ fn delete_project_removes_registered_worktrees() {
     assert!(info2.path.exists());
 
     assert!(db.delete_project(other.id, true).unwrap());
-    assert!(!info2.path.exists(), "the registered worktree itself is removed");
+    assert!(
+        !info2.path.exists(),
+        "the registered worktree itself is removed"
+    );
     let (code, output) = worktrees::git(&["worktree", "list", "--porcelain"], &repo2);
     assert_eq!(code, 0);
     assert!(
@@ -182,13 +179,7 @@ fn flow_project_id_tracks_the_flow() {
     });
     let db = Database::open(paths, config, false).unwrap();
     let project = db
-        .create_project(
-            "Demo",
-            &repo.display().to_string(),
-            Some("FLOW"),
-            true,
-            "",
-        )
+        .create_project("Demo", &repo.display().to_string(), Some("FLOW"), true, "")
         .unwrap();
     let _ticket = db
         .create_ticket(

@@ -70,10 +70,7 @@ impl Orchestrator {
 
     /// Project targeted by the current flow, `None` when no flow is running.
     pub fn flow_project_id(&self) -> Option<i64> {
-        self.state
-            .lock()
-            .expect("flow state poisoned")
-            .project_id
+        self.state.lock().expect("flow state poisoned").project_id
     }
 
     pub fn running(&self) -> bool {

@@ -366,6 +366,28 @@ impl Cascade {
             None
         };
 
+        let spec_refresh_note = if self.spec_refresh_pending {
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(12.0))
+                            .text_color(rgb(th::WARNING)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(th::WARNING_TEXT))
+                            .child(self.tr("drawer.spec_refresh_hint")),
+                    ),
+            )
+        } else {
+            None
+        };
+
         let title_input = self.drawer_title.clone();
         let intent_input = self.drawer_intent.clone();
         let spec_input = self.drawer_spec.clone();
@@ -388,6 +410,10 @@ impl Cascade {
                     .child(Textarea::new(&spec_input).h_full()),
             );
 
+        if let Some(note) = spec_refresh_note {
+            panel = panel.child(note);
+        }
+
         panel = panel.child(
             div()
                 .flex()
@@ -401,6 +427,18 @@ impl Cascade {
                         cx,
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.generate_spec(cx))),
+                )
+                .child(
+                    ghost_button(
+                        "reload-form",
+                        self.tr("drawer.reload_form"),
+                        Some(IconName::RefreshCw),
+                        cx,
+                    )
+                    .tooltip(self.tr("drawer.reload_tooltip"))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.reload_drawer_form(window, cx)),
+                    ),
                 )
                 .child(div().flex_1())
                 .child(
