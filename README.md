@@ -55,6 +55,16 @@ architecture, `Role::Implementer` → implementation, `Role::Reviewer` → revie
 are forwarded verbatim to the CLI and are never validated against
 `Harness::model_suggestions`.
 
+The **Settings** dialog edits these overrides directly: one editable field per phase
+(Planning, Architecture, Implementation, Review), each with a narrow dropdown that offers
+"Default model", the suggestions of the selected harness — resolved through
+`AppConfig::resolved_harness()` when the harness is `Auto` — and the values already typed for
+the other phases. The list is a shortcut, not a constraint: any identifier can be typed, and
+picking one never changes the harness. The kit's delegate-backed `Combobox` cannot hold a
+free-text value, so a row is composed from `Input` + a `select_field` trigger + a
+`DropdownMenu` of `PopupMenuItem`s — no new widget file. `MODEL_ROLES` in `forms.rs` is the
+single ordered list shared by the rows, the reload and the save path.
+
 On first launch, a demo project (`~/.cascade/demo-project`, a git repository created
 automatically) and four linked tickets are created so you can try the flow immediately.
 
@@ -165,6 +175,7 @@ crates/cascade-app/             GPUI desktop app
   board.rs                      five columns, cards, drag & drop
   drawer.rs                     ticket & links, live console, result & files (overlay)
   forms.rs                      new task / new ticket / new project / settings
+                                (harness, editable per-phase model comboboxes, policy)
   widgets.rs                    design system (tokens, chips, buttons, fields)
 assets/                         icon (SVG/PNG/ICNS)
 packaging/Info.plist            bundle metadata
@@ -201,7 +212,9 @@ multi-project isolation (codes, stats, cross-project dependencies refused, legac
 worktree cleanup, flow tracking), per-ticket worktree creation/reuse, translations (catalog
 parity, interpolation, status labels), agent tools sandboxing, the planner (JSON plan parsing,
 forward dependencies refused, dry-run split and dependency links persisted as backlog tickets),
-harness command construction and shell quoting, dry-run agents, the pull request lifecycle
+the per-phase model menu of the Settings dialog (harness order, cross-phase reuse,
+deduplication, no self-suggestion), harness command construction and shell quoting, dry-run
+agents, the pull request lifecycle
 (local merge, conflict abort, truncated review diff, verdict parsing) and end-to-end dry-run
 flows asserting that tickets reach `Done` in their own worktrees with a reviewed and merged
 (simulated) PR, plus the paused-review path finished by `merge_ticket_pr`.
