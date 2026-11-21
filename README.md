@@ -34,11 +34,26 @@ CASCADE_NO_SEED=1 cargo run -p cascade-app        # start with an empty board
 
 Data lives in `~/.cascade/`:
 
-- `config.json` — language, harness (or custom command), execution policy, active project
+- `config.json` — language, harness (or custom command), per-phase models, execution policy, active project (chmod 600)
 - `cascade.db` — projects, tickets, dependencies, execution logs
 - `worktrees/<project-key>/<ticket>/` — one git checkout per ticket
 
 `CASCADE_HOME=/other/folder` isolates this data (tests, profiles).
+
+`config.json` stays compatible in both directions: every key is `#[serde(default)]`, so a
+file written by an older build (no `harness`, no `agent_models`) still loads. Per-phase
+models are optional overrides of the harness default:
+
+```json
+"harness": "claude",
+"agent_models": { "planning": "", "architecture": "opus", "implementation": "sonnet", "review": "haiku" }
+```
+
+An absent, empty or whitespace-only entry means "use the default model of the harness".
+The slots map onto the phase roles (`Role::Orchestrator` → planning, `Role::Architect` →
+architecture, `Role::Implementer` → implementation, `Role::Reviewer` → review); the values
+are forwarded verbatim to the CLI and are never validated against
+`Harness::model_suggestions`.
 
 On first launch, a demo project (`~/.cascade/demo-project`, a git repository created
 automatically) and four linked tickets are created so you can try the flow immediately.
@@ -137,7 +152,7 @@ crates/cascade-core/            UI-agnostic engine (no GPUI dependency)
   dag.rs                        cycle detection, topological order, ready/blocked sets, waves
   worktrees.rs                  git worktree lifecycle (one checkout per ticket)
   pull_requests.rs              commit / push / PR creation, review diff, merge + local fallback
-  config.rs                     ~/.cascade/config.json (language, harness, policy)
+  config.rs                     ~/.cascade/config.json (language, harness, per-phase models, policy)
   i18n.rs + locales/*.yml       FR/EN catalogs embedded with include_str!
   agents/
     harness.rs                  Claude Code / Hermes / Pi / OpenCode / custom runner
