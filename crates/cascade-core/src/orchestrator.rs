@@ -18,7 +18,7 @@ use crate::agents::{self, AgentContext, AgentResult, ParentContext};
 use crate::config::ConfigManager;
 use crate::dag;
 use crate::db::Database;
-use crate::i18n::{Language, status_label, t};
+use crate::i18n::{status_label, t, Language};
 use crate::models::{FlowState, LogLevel, Project, Status, Ticket};
 use crate::worktrees;
 
@@ -122,11 +122,7 @@ impl Orchestrator {
             return (false, message);
         }
         if !crate::config::expand_tilde(&project.path).is_dir() {
-            let message = t(
-                language,
-                "flow.project_missing",
-                &[("path", &project.path)],
-            );
+            let message = t(language, "flow.project_missing", &[("path", &project.path)]);
             *self.state.lock().expect("flow state poisoned") = FlowState {
                 running: false,
                 message: message.clone(),
@@ -199,7 +195,11 @@ impl Orchestrator {
         {
             return (false, t(language, "flow.ticket_busy", &[]));
         }
-        let Some(project) = self.db.get_project(ticket.project_id.unwrap_or_default()).ok().flatten()
+        let Some(project) = self
+            .db
+            .get_project(ticket.project_id.unwrap_or_default())
+            .ok()
+            .flatten()
         else {
             return (false, t(language, "flow.ticket_no_project", &[]));
         };
@@ -209,7 +209,12 @@ impl Orchestrator {
                 t(language, "flow.project_missing", &[("path", &project.path)]),
             );
         }
-        if self.run_id.lock().map(|value| value.is_empty()).unwrap_or(true) {
+        if self
+            .run_id
+            .lock()
+            .map(|value| value.is_empty())
+            .unwrap_or(true)
+        {
             if let Ok(mut run_id) = self.run_id.lock() {
                 *run_id = Uuid::new_v4().to_string();
             }
@@ -265,11 +270,7 @@ impl Orchestrator {
             };
             let config = self.config().get();
             let max_parallel = config.max_parallel.max(1) as usize;
-            let active_count = self
-                .active
-                .lock()
-                .map(|active| active.len())
-                .unwrap_or(0);
+            let active_count = self.active.lock().map(|active| active.len()).unwrap_or(0);
             let mut free = max_parallel.saturating_sub(active_count);
             for ticket_id in dag::ready_ticket_ids(&tickets, &edges) {
                 if free == 0 || self.stop.load(Ordering::SeqCst) {
@@ -292,11 +293,7 @@ impl Orchestrator {
                 launched += 1;
                 free -= 1;
             }
-            let active_count = self
-                .active
-                .lock()
-                .map(|active| active.len())
-                .unwrap_or(0);
+            let active_count = self.active.lock().map(|active| active.len()).unwrap_or(0);
             if active_count == 0 {
                 break;
             }
@@ -307,8 +304,14 @@ impl Orchestrator {
             self.set_message(t(language, "flow.stopped", &[]));
         } else {
             let tickets = self.db.list_tickets(Some(project.id)).unwrap_or_default();
-            let remaining = tickets.iter().filter(|ticket| ticket.status == Status::Ready).count();
-            let review = tickets.iter().filter(|ticket| ticket.status == Status::Review).count();
+            let remaining = tickets
+                .iter()
+                .filter(|ticket| ticket.status == Status::Ready)
+                .count();
+            let review = tickets
+                .iter()
+                .filter(|ticket| ticket.status == Status::Review)
+                .count();
             if remaining > 0 {
                 self.set_message(t(
                     language,
@@ -510,8 +513,7 @@ impl Orchestrator {
             );
         }
 
-        let result: AgentResult =
-            agents::run_agent(ticket.agent_role, &config, &context, &emit);
+        let result: AgentResult = agents::run_agent(ticket.agent_role, &config, &context, &emit);
 
         if self.stop.load(Ordering::SeqCst) {
             let _ = self.db.set_status(ticket_id, Status::Ready);
@@ -624,7 +626,10 @@ impl Orchestrator {
             "step",
             &t(language, "log.spec_start", &[("code", &ticket.code)]),
         );
-        let workspace = match ticket.project_id.and_then(|id| self.db.get_project(id).ok().flatten()) {
+        let workspace = match ticket
+            .project_id
+            .and_then(|id| self.db.get_project(id).ok().flatten())
+        {
             Some(project) => crate::config::expand_tilde(&project.path),
             None => config.workspace(),
         };
@@ -697,4 +702,3 @@ impl Orchestrator {
             .unwrap_or(false)
     }
 }
-

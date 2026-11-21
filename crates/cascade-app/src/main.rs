@@ -9,8 +9,8 @@ mod widgets;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{
-    AppContext as _, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowOptions,
-    application, init, open_window, px, size,
+    application, init, open_window, px, size, AppContext as _, Bounds, SharedString,
+    TitlebarOptions, WindowBounds, WindowOptions,
 };
 
 fn main() {

@@ -14,6 +14,6 @@ pub mod orchestrator;
 pub mod theme;
 pub mod worktrees;
 
-pub use config::{AppConfig, ConfigManager, AppPaths};
+pub use config::{AppConfig, AppPaths, ConfigManager};
 pub use db::Database;
 pub use models::*;

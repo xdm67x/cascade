@@ -123,6 +123,7 @@
 "error.dep_missing": "Ticket(s) introuvable(s) : {ids}"
 "error.deps_unchanged": "Dépendances inchangées"
 "error.existing_file": "{path} existe et n'est pas un dossier"
+"error.not_a_worktree": "{path} n'est pas un worktree de ce dépôt"
 "error.folder_missing": "Dossier introuvable : {path}"
 "error.git_init": "git init a échoué"
 "error.git_unavailable": "git indisponible : {error}"

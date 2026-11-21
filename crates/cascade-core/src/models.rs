@@ -41,7 +41,9 @@ impl Status {
     }
 
     pub fn parse(value: &str) -> Option<Status> {
-        Status::ALL.into_iter().find(|status| status.as_str() == value)
+        Status::ALL
+            .into_iter()
+            .find(|status| status.as_str() == value)
     }
 
     /// Colours only: labels and hints come from the i18n catalogs.
@@ -222,11 +224,15 @@ pub struct Ticket {
 impl Ticket {
     /// A parent that has not reached `done` still blocks execution.
     pub fn blocked(&self) -> bool {
-        self.parents.iter().any(|parent| parent.status != Status::Done)
+        self.parents
+            .iter()
+            .any(|parent| parent.status != Status::Done)
     }
 
     pub fn pending_parents(&self) -> impl Iterator<Item = &TicketRef> {
-        self.parents.iter().filter(|parent| parent.status != Status::Done)
+        self.parents
+            .iter()
+            .filter(|parent| parent.status != Status::Done)
     }
 }
 

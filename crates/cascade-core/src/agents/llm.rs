@@ -6,14 +6,16 @@
 
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::config::{AppConfig, Provider};
 use crate::i18n::t;
 use crate::models::Role;
 
-use super::tools::{AgentContext, WorkspaceTools, tool_schemas};
-use super::{AgentResult, Emit, extract_summary, initial_prompt, strip_fence, system_prompt, tool_names};
+use super::tools::{tool_schemas, AgentContext, WorkspaceTools};
+use super::{
+    extract_summary, initial_prompt, strip_fence, system_prompt, tool_names, AgentResult, Emit,
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(240);
 const MAX_TOOL_OUTPUT: usize = 6000;
@@ -53,11 +55,7 @@ fn request_model(config: &AppConfig) -> String {
     model.to_string()
 }
 
-fn post_json(
-    url: &str,
-    headers: &[(&str, &str)],
-    body: &Value,
-) -> Result<Value, String> {
+fn post_json(url: &str, headers: &[(&str, &str)], body: &Value) -> Result<Value, String> {
     let mut request = ureq::post(url).timeout(REQUEST_TIMEOUT);
     for (name, value) in headers {
         request = request.set(name, value);
@@ -132,7 +130,11 @@ fn openai_loop(
             "messages": messages,
             "temperature": config.temperature,
         });
-        if schemas.as_array().map(|tools| !tools.is_empty()).unwrap_or(false) {
+        if schemas
+            .as_array()
+            .map(|tools| !tools.is_empty())
+            .unwrap_or(false)
+        {
             body["tools"] = schemas.clone();
             body["tool_choice"] = json!("auto");
         }
@@ -285,7 +287,11 @@ fn anthropic_loop(
     let system = format!(
         "{}\n\n{}",
         system_prompt(role),
-        t(language, "agent.output_language", &[("language", language.name())])
+        t(
+            language,
+            "agent.output_language",
+            &[("language", language.name())]
+        )
     );
     let mut messages: Vec<Value> = vec![json!({
         "role": "user",
@@ -371,7 +377,10 @@ fn anthropic_loop(
         messages.push(json!({"role": "assistant", "content": blocks}));
         let mut results: Vec<Value> = Vec::new();
         for (id, name, input) in tool_uses {
-            emit("tool", &format!("→ {name}({})", truncate(&input.to_string(), 260)));
+            emit(
+                "tool",
+                &format!("→ {name}({})", truncate(&input.to_string(), 260)),
+            );
             let outcome = tools.dispatch(&name, &input);
             emit(
                 if outcome.ok { "tool" } else { "error" },

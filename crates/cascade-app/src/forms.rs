@@ -1,17 +1,17 @@
 //! Modal forms: new ticket, new project and settings.
 
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
 use cascade_core::config::{AppConfig, Provider};
-use cascade_core::i18n::{Language, status_label as translated_status, t};
+use cascade_core::i18n::{status_label as translated_status, t, Language};
 use cascade_core::models::{Role, Status};
 use cascade_core::theme as th;
 
-use crate::widgets::*;
 use crate::app::{Cascade, ToastKind};
+use crate::widgets::*;
 
 pub struct NewTicketForm {
     pub title: Entity<InputState>,
@@ -62,9 +62,7 @@ impl NewProjectForm {
         NewProjectForm {
             name: cx.new(|cx| InputState::new(window, cx)),
             key: cx.new(|cx| InputState::new(window, cx)),
-            path: cx.new(|cx| {
-                InputState::new(window, cx).default_value(default_path)
-            }),
+            path: cx.new(|cx| InputState::new(window, cx).default_value(default_path)),
             worktree_root: cx.new(|cx| InputState::new(window, cx)),
             init_git: true,
         }
@@ -93,17 +91,21 @@ impl SettingsForm {
         self.provider = config.provider;
         self.dry_run = config.dry_run;
         self.auto_validate = config.auto_validate;
-        self.model
-            .update(cx, |state, cx| state.set_value(config.model.clone(), window, cx));
-        self.api_key
-            .update(cx, |state, cx| state.set_value(config.api_key.clone(), window, cx));
-        self.api_base
-            .update(cx, |state, cx| state.set_value(config.api_base.clone(), window, cx));
+        self.model.update(cx, |state, cx| {
+            state.set_value(config.model.clone(), window, cx)
+        });
+        self.api_key.update(cx, |state, cx| {
+            state.set_value(config.api_key.clone(), window, cx)
+        });
+        self.api_base.update(cx, |state, cx| {
+            state.set_value(config.api_base.clone(), window, cx)
+        });
         self.parallel.update(cx, |state, cx| {
             state.set_value(config.max_parallel.to_string(), window, cx)
         });
-        self.steps
-            .update(cx, |state, cx| state.set_value(config.max_steps.to_string(), window, cx));
+        self.steps.update(cx, |state, cx| {
+            state.set_value(config.max_steps.to_string(), window, cx)
+        });
         self.temperature.update(cx, |state, cx| {
             state.set_value(format!("{:.2}", config.temperature), window, cx)
         });
@@ -131,8 +133,12 @@ impl Cascade {
         let intent_input = self.new_ticket.intent.clone();
 
         let view = cx.entity().downgrade();
-        let role_button =
-            select_field("new-ticket-role", &self.tr("ticket.role_label"), role.label(), cx)
+        let role_button = select_field(
+            "new-ticket-role",
+            &self.tr("ticket.role_label"),
+            role.label(),
+            cx,
+        )
         .w_full()
         .dropdown_menu(move |menu, _, _cx| {
             let mut menu = menu.min_w(px(220.0));
@@ -162,22 +168,22 @@ impl Cascade {
         .dropdown_menu({
             let view = cx.entity().downgrade();
             move |menu, _, _cx| {
-            let mut menu = menu.min_w(px(220.0));
-            for option in Status::ALL {
-                let label = translated_status(Language::Fr, option.as_str());
-                let view = view.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(label)
-                        .checked(option == status)
-                        .on_click(move |_, _window, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.new_ticket.status = option;
-                                cx.notify();
-                            });
-                        }),
-                );
-            }
-            menu
+                let mut menu = menu.min_w(px(220.0));
+                for option in Status::ALL {
+                    let label = translated_status(Language::Fr, option.as_str());
+                    let view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(option == status)
+                            .on_click(move |_, _window, cx: &mut App| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.new_ticket.status = option;
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
             }
         });
 
@@ -370,21 +376,18 @@ impl Cascade {
             .trim()
             .to_string();
         if name.is_empty() || path.is_empty() {
-            self.toast(
-                t(language, "project.required", &[]),
-                ToastKind::Warning,
-                cx,
-            );
+            self.toast(t(language, "project.required", &[]), ToastKind::Warning, cx);
             return;
         }
-        let key = if key.is_empty() { None } else { Some(key.as_str()) };
-        match self.db.create_project(
-            &name,
-            &path,
-            key,
-            self.new_project.init_git,
-            &worktree_root,
-        ) {
+        let key = if key.is_empty() {
+            None
+        } else {
+            Some(key.as_str())
+        };
+        match self
+            .db
+            .create_project(&name, &path, key, self.new_project.init_git, &worktree_root)
+        {
             Ok(project) => {
                 let id = project.id;
                 let label = project.name.clone();
@@ -419,8 +422,12 @@ impl Cascade {
         let temperature = self.settings.temperature.clone();
 
         let view = cx.entity().downgrade();
-        let language_button =
-            select_field("settings-language", &self.tr("settings.language"), language.label(), cx)
+        let language_button = select_field(
+            "settings-language",
+            &self.tr("settings.language"),
+            language.label(),
+            cx,
+        )
         .w_full()
         .dropdown_menu(move |menu, _, _cx| {
             let mut menu = menu.min_w(px(200.0));
@@ -441,8 +448,12 @@ impl Cascade {
         });
 
         let view = cx.entity().downgrade();
-        let provider_button =
-            select_field("settings-provider", &self.tr("settings.provider"), provider.label(), cx)
+        let provider_button = select_field(
+            "settings-provider",
+            &self.tr("settings.provider"),
+            provider.label(),
+            cx,
+        )
         .w_full()
         .dropdown_menu(move |menu, _, _cx| {
             let mut menu = menu.min_w(px(240.0));
@@ -529,9 +540,17 @@ impl Cascade {
                 div()
                     .flex()
                     .gap(px(12.0))
-                    .child(field_with_label(self.tr("settings.parallel"), &parallel, cx))
+                    .child(field_with_label(
+                        self.tr("settings.parallel"),
+                        &parallel,
+                        cx,
+                    ))
                     .child(field_with_label(self.tr("settings.steps"), &steps, cx))
-                    .child(field_with_label(self.tr("settings.temperature"), &temperature, cx)),
+                    .child(field_with_label(
+                        self.tr("settings.temperature"),
+                        &temperature,
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -637,11 +656,7 @@ impl Cascade {
     }
 }
 
-fn field_with_label(
-    label: String,
-    state: &Entity<InputState>,
-    _cx: &mut Context<Cascade>,
-) -> Div {
+fn field_with_label(label: String, state: &Entity<InputState>, _cx: &mut Context<Cascade>) -> Div {
     div()
         .flex_1()
         .flex()

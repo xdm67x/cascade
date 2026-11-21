@@ -17,8 +17,8 @@ use cascade_core::i18n::t;
 use cascade_core::models::{Status, Ticket};
 use cascade_core::theme as th;
 
-use crate::widgets::*;
 use crate::app::Cascade;
+use crate::widgets::*;
 
 const CANVAS_HEIGHT: f32 = 560.0;
 const MIN_ZOOM: f32 = 0.35;
@@ -361,7 +361,8 @@ impl Cascade {
             let bar_width = (3.0 * zoom).clamp(2.2, 4.0);
             let pad = (9.0 * zoom).clamp(5.0, 11.0);
             let show_title = zoom >= TITLE_ZOOM;
-            let title = crate::drawer::truncate_chars(&ticket.title, if show_title { 40 } else { 12 });
+            let title =
+                crate::drawer::truncate_chars(&ticket.title, if show_title { 40 } else { 12 });
 
             let mut card = div()
                 .id(SharedString::from(format!("dag-node-{}", id)))
@@ -379,17 +380,13 @@ impl Cascade {
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(bar_width))
-                        .h_full()
-                        .bg(rgb(if ticket.blocked() && status != Status::Done {
-                            th::DANGER
-                        } else {
-                            accent
-                        })),
-                )
+                .child(div().flex_shrink_0().w(px(bar_width)).h_full().bg(rgb(
+                    if ticket.blocked() && status != Status::Done {
+                        th::DANGER
+                    } else {
+                        accent
+                    },
+                )))
                 .child(
                     div()
                         .flex()
@@ -645,8 +642,10 @@ impl Cascade {
             .gap(px(8.0))
             .child(section_label(self.tr("dag.waves")));
         let waves = cascade_core::dag::execution_waves(tickets, &self.edges).unwrap_or_default();
-        let by_id: HashMap<i64, Ticket> =
-            tickets.iter().map(|ticket| (ticket.id, ticket.clone())).collect();
+        let by_id: HashMap<i64, Ticket> = tickets
+            .iter()
+            .map(|ticket| (ticket.id, ticket.clone()))
+            .collect();
         for (index, wave) in waves.iter().enumerate() {
             let mut row = div()
                 .flex()

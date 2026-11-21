@@ -123,6 +123,7 @@
 "error.dep_missing": "Unknown ticket(s): {ids}"
 "error.deps_unchanged": "Dependencies unchanged"
 "error.existing_file": "{path} exists and is not a folder"
+"error.not_a_worktree": "{path} is not a worktree of this repository"
 "error.folder_missing": "Folder not found: {path}"
 "error.git_init": "git init failed"
 "error.git_unavailable": "git unavailable: {error}"

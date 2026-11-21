@@ -13,7 +13,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::config::AppConfig;
-use crate::i18n::{Language, t};
+use crate::i18n::{t, Language};
 use crate::models::Role;
 
 pub use tools::{AgentContext, ParentContext, WorkspaceTools};
@@ -50,7 +50,12 @@ impl AgentResult {
 pub type Emit<'a> = &'a dyn Fn(&str, &str);
 
 /// Run one agent for a ticket. `emit` receives the live console lines.
-pub fn run_agent(role: Role, config: &AppConfig, context: &AgentContext, emit: Emit<'_>) -> AgentResult {
+pub fn run_agent(
+    role: Role,
+    config: &AppConfig,
+    context: &AgentContext,
+    emit: Emit<'_>,
+) -> AgentResult {
     if !context.workspace.exists() {
         emit(
             "error",
@@ -74,7 +79,10 @@ pub fn run_agent(role: Role, config: &AppConfig, context: &AgentContext, emit: E
     let mut files = result.changed_files.clone();
     files.sort();
     files.dedup();
-    AgentResult { changed_files: files, ..result }
+    AgentResult {
+        changed_files: files,
+        ..result
+    }
 }
 
 /// Generate a spec without executing the ticket (dry-run or LLM).
@@ -146,7 +154,13 @@ fn slug_of(title: &str) -> String {
     let slug: String = title
         .to_lowercase()
         .chars()
-        .map(|character| if character.is_ascii_alphanumeric() { character } else { '_' })
+        .map(|character| {
+            if character.is_ascii_alphanumeric() {
+                character
+            } else {
+                '_'
+            }
+        })
         .collect::<String>()
         .trim_matches('_')
         .chars()
@@ -170,7 +184,13 @@ pub fn target_files(context: &AgentContext, root: &Path) -> Vec<(String, String,
     let slug = slug_of(&context.title);
 
     let candidates: Vec<(String, &str, &str)> = if [
-        "test", "quality", "qualité", "qualite", "coverage", "couverture", "pytest",
+        "test",
+        "quality",
+        "qualité",
+        "qualite",
+        "coverage",
+        "couverture",
+        "pytest",
     ]
     .iter()
     .any(|word| text.contains(word))
@@ -185,7 +205,11 @@ pub fn target_files(context: &AgentContext, root: &Path) -> Vec<(String, String,
                 ("package.json".into(), "modify", "spec.target_package"),
             ],
             Stack::Python => vec![
-                ("tests/test_integration.py".into(), "create", "spec.target_test"),
+                (
+                    "tests/test_integration.py".into(),
+                    "create",
+                    "spec.target_test",
+                ),
                 ("tests/conftest.py".into(), "modify", "spec.target_conftest"),
                 ("pyproject.toml".into(), "modify", "spec.target_pyproject"),
             ],
@@ -213,18 +237,42 @@ pub fn target_files(context: &AgentContext, root: &Path) -> Vec<(String, String,
     {
         match stack {
             Stack::Rust => vec![
-                ("src/observability/metrics.rs".into(), "create", "spec.target_metrics"),
-                ("src/observability/mod.rs".into(), "create", "spec.target_mod"),
+                (
+                    "src/observability/metrics.rs".into(),
+                    "create",
+                    "spec.target_metrics",
+                ),
+                (
+                    "src/observability/mod.rs".into(),
+                    "create",
+                    "spec.target_mod",
+                ),
                 ("src/main.rs".into(), "modify", "spec.target_entry"),
             ],
             Stack::Node => vec![
-                ("src/observability/metrics.ts".into(), "create", "spec.target_metrics"),
-                ("src/observability/index.ts".into(), "create", "spec.target_mod"),
+                (
+                    "src/observability/metrics.ts".into(),
+                    "create",
+                    "spec.target_metrics",
+                ),
+                (
+                    "src/observability/index.ts".into(),
+                    "create",
+                    "spec.target_mod",
+                ),
                 ("src/index.ts".into(), "modify", "spec.target_entry"),
             ],
             Stack::Python => vec![
-                ("src/observability/metrics.py".into(), "create", "spec.target_metrics"),
-                ("src/observability/__init__.py".into(), "create", "spec.target_metrics_init"),
+                (
+                    "src/observability/metrics.py".into(),
+                    "create",
+                    "spec.target_metrics",
+                ),
+                (
+                    "src/observability/__init__.py".into(),
+                    "create",
+                    "spec.target_metrics_init",
+                ),
                 ("main.py".into(), "modify", "spec.target_main"),
             ],
         }
@@ -234,21 +282,57 @@ pub fn target_files(context: &AgentContext, root: &Path) -> Vec<(String, String,
     {
         match stack {
             Stack::Rust => vec![
-                ("src/cache/redis_cache.rs".into(), "create", "spec.target_cache"),
-                ("src/cache/mod.rs".into(), "create", "spec.target_cache_init"),
-                ("tests/redis_cache.rs".into(), "create", "spec.target_cache_tests"),
+                (
+                    "src/cache/redis_cache.rs".into(),
+                    "create",
+                    "spec.target_cache",
+                ),
+                (
+                    "src/cache/mod.rs".into(),
+                    "create",
+                    "spec.target_cache_init",
+                ),
+                (
+                    "tests/redis_cache.rs".into(),
+                    "create",
+                    "spec.target_cache_tests",
+                ),
                 ("Cargo.toml".into(), "modify", "spec.target_cargo"),
             ],
             Stack::Node => vec![
-                ("src/cache/redisCache.ts".into(), "create", "spec.target_cache"),
-                ("src/cache/index.ts".into(), "create", "spec.target_cache_init"),
-                ("src/cache/redisCache.test.ts".to_string(), "create", "spec.target_cache_tests"),
+                (
+                    "src/cache/redisCache.ts".into(),
+                    "create",
+                    "spec.target_cache",
+                ),
+                (
+                    "src/cache/index.ts".into(),
+                    "create",
+                    "spec.target_cache_init",
+                ),
+                (
+                    "src/cache/redisCache.test.ts".to_string(),
+                    "create",
+                    "spec.target_cache_tests",
+                ),
                 ("package.json".into(), "modify", "spec.target_package"),
             ],
             Stack::Python => vec![
-                ("src/cache/redis_cache.py".into(), "create", "spec.target_cache"),
-                ("src/cache/__init__.py".into(), "create", "spec.target_cache_init"),
-                ("tests/test_redis_cache.py".into(), "create", "spec.target_cache_tests"),
+                (
+                    "src/cache/redis_cache.py".into(),
+                    "create",
+                    "spec.target_cache",
+                ),
+                (
+                    "src/cache/__init__.py".into(),
+                    "create",
+                    "spec.target_cache_init",
+                ),
+                (
+                    "tests/test_redis_cache.py".into(),
+                    "create",
+                    "spec.target_cache_tests",
+                ),
                 ("config.py".into(), "modify", "spec.target_config"),
             ],
         }
@@ -272,17 +356,22 @@ pub fn target_files(context: &AgentContext, root: &Path) -> Vec<(String, String,
     candidates
         .into_iter()
         .map(|(path, action, detail_key)| {
-            let action = if existing.contains(&path) { "modify" } else { action };
-            (
-                path,
-                action.to_string(),
-                t(language, detail_key, &[]),
-            )
+            let action = if existing.contains(&path) {
+                "modify"
+            } else {
+                action
+            };
+            (path, action.to_string(), t(language, detail_key, &[]))
         })
         .collect()
 }
 
-fn collect_files(root: &Path, directory: &Path, out: &mut std::collections::HashSet<String>, depth: usize) {
+fn collect_files(
+    root: &Path,
+    directory: &Path,
+    out: &mut std::collections::HashSet<String>,
+    depth: usize,
+) {
     if depth > 6 {
         return;
     }
@@ -292,7 +381,10 @@ fn collect_files(root: &Path, directory: &Path, out: &mut std::collections::Hash
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().into_owned();
-        if matches!(name.as_str(), ".git" | "node_modules" | "target" | "dist" | "build" | ".venv") {
+        if matches!(
+            name.as_str(),
+            ".git" | "node_modules" | "target" | "dist" | "build" | ".venv"
+        ) {
             continue;
         }
         if path.is_dir() {
@@ -351,7 +443,12 @@ fn detect_stack(root: &Path, language: Language) -> String {
     }
 }
 
-fn compose_spec(context: &AgentContext, stack: &str, files: &[(String, String, String)], tree: &str) -> String {
+fn compose_spec(
+    context: &AgentContext,
+    stack: &str,
+    files: &[(String, String, String)],
+    tree: &str,
+) -> String {
     let language = context.language;
     let intent = if context.intent.trim().is_empty() {
         context.title.clone()
@@ -375,8 +472,13 @@ fn compose_spec(context: &AgentContext, stack: &str, files: &[(String, String, S
             ));
         }
     }
-    let steps = (1..=5)
-        .map(|index| t(language, &format!("spec.plan_{index}"), &[("intent", &intent.to_lowercase())]));
+    let steps = (1..=5).map(|index| {
+        t(
+            language,
+            &format!("spec.plan_{index}"),
+            &[("intent", &intent.to_lowercase())],
+        )
+    });
     let plan_block = steps
         .enumerate()
         .map(|(index, step)| format!("{}. {step}", index + 1))
@@ -454,7 +556,10 @@ fn dry_spec(config: &AppConfig, context: &AgentContext, emit: Emit<'_>) -> Agent
     beat(300);
 
     let stack = detect_stack(root, language);
-    emit("thinking", &t(language, "spec.dry_stack", &[("stack", &stack)]));
+    emit(
+        "thinking",
+        &t(language, "spec.dry_stack", &[("stack", &stack)]),
+    );
     for candidate in ["README.md", "pyproject.toml", "package.json"] {
         let path = root.join(candidate);
         if path.is_file() {
@@ -517,7 +622,11 @@ fn dry_dev(role: Role, config: &AppConfig, context: &AgentContext, emit: Emit<'_
     );
     for (path, action, detail) in &targets {
         beat(450);
-        let verb = if action == "read" { "read_file" } else { "write_file" };
+        let verb = if action == "read" {
+            "read_file"
+        } else {
+            "write_file"
+        };
         emit("tool", &format!("→ {verb}({{\"path\": \"{path}\"}})"));
         let mut label = t(language, &format!("spec.action_{action}"), &[]);
         if let Some(first) = label.get(0..1) {

@@ -4,12 +4,12 @@
 //! same colours, radii, sizes and typography, so the rewrite is visually
 //! indistinguishable from the Python app.
 
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 
-use cascade_core::i18n::{Language, status_label};
+use cascade_core::i18n::{status_label, Language};
 use cascade_core::models::{Role, Status};
 use cascade_core::theme as th;
 
@@ -143,7 +143,11 @@ pub fn icon_for_role(role: Role) -> IconName {
 /// Small mono badge for dependency codes (`dep-badge`).
 pub fn dep_badge(label: impl Into<SharedString>, icon: Option<IconName>, blocked: bool) -> Div {
     let (fg, bg, border) = if blocked {
-        (0xFCA5A5u32, rgb(0xEF4444).opacity(0.18), rgb(0xEF4444).opacity(0.5))
+        (
+            0xFCA5A5u32,
+            rgb(0xEF4444).opacity(0.18),
+            rgb(0xEF4444).opacity(0.5),
+        )
     } else {
         (th::MUTED, rgb(th::SURFACE_2), rgb(th::BORDER))
     };
@@ -173,7 +177,11 @@ pub fn dep_badge(label: impl Into<SharedString>, icon: Option<IconName>, blocked
     badge.child(div().truncate().min_w(px(0.0)).child(label.into()))
 }
 
-pub fn stat_chip(value: impl Into<SharedString>, label: impl Into<SharedString>, color: u32) -> Div {
+pub fn stat_chip(
+    value: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    color: u32,
+) -> Div {
     div()
         .flex()
         .flex_col()
@@ -185,12 +193,7 @@ pub fn stat_chip(value: impl Into<SharedString>, label: impl Into<SharedString>,
         .bg(rgb(th::SURFACE))
         .border_1()
         .border_color(rgb(th::BORDER))
-        .child(text(
-            value.into(),
-            16.0,
-            color,
-            FontWeight::SEMIBOLD,
-        ))
+        .child(text(value.into(), 16.0, color, FontWeight::SEMIBOLD))
         .child(
             div()
                 .text_size(px(10.0))
@@ -260,12 +263,7 @@ pub fn danger_button(
 }
 
 /// Borderless icon action used in the header, columns and drawer.
-pub fn icon_button(
-    id: impl Into<ElementId>,
-    icon: IconName,
-    color: u32,
-    cx: &App,
-) -> Button {
+pub fn icon_button(id: impl Into<ElementId>, icon: IconName, color: u32, cx: &App) -> Button {
     let style = ButtonCustomVariant::new(cx)
         .color(rgb(th::SURFACE).opacity(0.0).into())
         .foreground(rgb(color).into())
@@ -299,7 +297,11 @@ pub fn brand_mark() -> Div {
         .items_center()
         .justify_center()
         .shadow_md()
-        .child(Icon::new(IconName::Droplet).size(px(16.0)).text_color(white()))
+        .child(
+            Icon::new(IconName::Droplet)
+                .size(px(16.0))
+                .text_color(white()),
+        )
 }
 
 /// The dark, outlined dropdown trigger used in the header.

@@ -10,10 +10,7 @@ use cascade_core::models::{Role, Status};
 use cascade_core::orchestrator::Orchestrator;
 
 fn scratch_home(name: &str) -> std::path::PathBuf {
-    let home = std::env::temp_dir().join(format!(
-        "cascade-flow-{name}-{}",
-        uuid::Uuid::new_v4()
-    ));
+    let home = std::env::temp_dir().join(format!("cascade-flow-{name}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
     home
 }
@@ -83,14 +80,26 @@ fn dry_run_flow_completes_the_dag() {
     let first = db.get_ticket(first.id).unwrap().unwrap();
     let second = db.get_ticket(second.id).unwrap().unwrap();
     let third = db.get_ticket(third.id).unwrap().unwrap();
-    assert_eq!(first.status, Status::Done, "first ticket: {:?}", first.status);
-    assert_eq!(second.status, Status::Done, "second ticket: {:?}", second.status);
+    assert_eq!(
+        first.status,
+        Status::Done,
+        "first ticket: {:?}",
+        first.status
+    );
+    assert_eq!(
+        second.status,
+        Status::Done,
+        "second ticket: {:?}",
+        second.status
+    );
     // A backlog ticket is not launched by the flow.
     assert_eq!(third.status, Status::Backlog);
 
     // Each executed ticket got its own worktree on its own branch.
     assert!(first.worktree_branch.starts_with("cascade/"));
-    assert!(std::path::Path::new(&first.worktree_path).join(".git").is_file());
+    assert!(std::path::Path::new(&first.worktree_path)
+        .join(".git")
+        .is_file());
     assert!(second.worktree_branch.starts_with("cascade/"));
     assert!(second.summary.contains("FLOW-2"));
 
@@ -100,7 +109,9 @@ fn dry_run_flow_completes_the_dag() {
 
     let logs = db.logs(first.id, 0, 500).unwrap();
     assert!(logs.len() > 3, "expected agent logs, got {}", logs.len());
-    assert!(logs.iter().any(|entry| entry.level == cascade_core::models::LogLevel::Success));
+    assert!(logs
+        .iter()
+        .any(|entry| entry.level == cascade_core::models::LogLevel::Success));
 
     let _ = std::fs::remove_dir_all(home);
 }

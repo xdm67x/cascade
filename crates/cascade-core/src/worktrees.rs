@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::AppPaths;
-use crate::i18n::{Language, t};
+use crate::i18n::{t, Language};
 use crate::models::Project;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -116,7 +116,10 @@ pub fn is_repository(path: &Path) -> bool {
     if code != 0 {
         return false;
     }
-    match (PathBuf::from(output.trim()).canonicalize(), path.canonicalize()) {
+    match (
+        PathBuf::from(output.trim()).canonicalize(),
+        path.canonicalize(),
+    ) {
         (Ok(left), Ok(right)) => left == right,
         _ => false,
     }
@@ -132,7 +135,10 @@ pub fn init_repository(path: &Path, language: Language) -> Result<(), WorktreeEr
         WorktreeError::new(t(
             language,
             "error.mkdir",
-            &[("path", &path.display().to_string()), ("error", &error.to_string())],
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &error.to_string()),
+            ],
         ))
     })?;
     if !is_repository(path) {
@@ -177,7 +183,11 @@ pub fn default_branch(path: &Path) -> String {
 }
 
 fn branch_exists(repo: &Path, branch: &str) -> bool {
-    git(&["rev-parse", "--verify", &format!("refs/heads/{branch}")], repo).0 == 0
+    git(
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+        repo,
+    )
+    .0 == 0
 }
 
 /// Map worktree path -> checked-out branch.
@@ -319,10 +329,17 @@ fn ensure_worktree_locked(
                 WorktreeError::new(t(
                     language,
                     "error.cleanup",
-                    &[("path", &path.display().to_string()), ("error", &error.to_string())],
+                    &[
+                        ("path", &path.display().to_string()),
+                        ("error", &error.to_string()),
+                    ],
                 ))
             })?;
-        } else if path.is_dir() && std::fs::read_dir(&path).map(|mut i| i.next().is_none()).unwrap_or(false) {
+        } else if path.is_dir()
+            && std::fs::read_dir(&path)
+                .map(|mut i| i.next().is_none())
+                .unwrap_or(false)
+        {
             std::fs::remove_dir(&path).map_err(|_| {
                 WorktreeError::new(t(
                     language,
@@ -341,7 +358,12 @@ fn ensure_worktree_locked(
 
     let path_string = path.display().to_string();
     let args: Vec<String> = if branch_exists(repo, &branch) {
-        vec!["worktree".into(), "add".into(), path_string.clone(), branch.clone()]
+        vec![
+            "worktree".into(),
+            "add".into(),
+            path_string.clone(),
+            branch.clone(),
+        ]
     } else {
         let mut start = base.unwrap_or("").trim().to_string();
         if start.is_empty() || !branch_exists(repo, &start) {
@@ -363,7 +385,11 @@ fn ensure_worktree_locked(
     let (code_result, output) = git(&arg_refs, repo);
     if code_result != 0 {
         return Err(WorktreeError::new(if output.is_empty() {
-            t(language, "error.worktree_add", &[("path", &path.display().to_string())])
+            t(
+                language,
+                "error.worktree_add",
+                &[("path", &path.display().to_string())],
+            )
         } else {
             output
         }));
@@ -392,6 +418,16 @@ pub fn remove_worktree(
     if !target.exists() {
         let _ = git(&["worktree", "prune"], &repo);
         return Ok(());
+    }
+    // Only a worktree registered on this repository may be force-removed:
+    // the path can come from the database, never trust it blindly.
+    let resolved = target.canonicalize().unwrap_or(target.clone());
+    if !registered_worktrees(&repo).contains_key(&resolved) {
+        return Err(WorktreeError::new(t(
+            language,
+            "error.not_a_worktree",
+            &[("path", &target.display().to_string())],
+        )));
     }
     let target_string = target.display().to_string();
     let (code, output) = git(&["worktree", "remove", "--force", &target_string], &repo);

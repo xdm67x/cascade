@@ -9,12 +9,29 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::i18n::{Language, t};
+use crate::i18n::{t, Language};
 
 const IGNORED_DIRS: &[&str] = &[
-    ".git", ".hg", ".svn", ".venv", "venv", "env", "node_modules", "__pycache__",
-    ".mypy_cache", ".pytest_cache", ".ruff_cache", ".next", ".nuxt", ".turbo", "dist",
-    "build", "target", ".idea", ".vscode", ".DS_Store",
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    "dist",
+    "build",
+    "target",
+    ".idea",
+    ".vscode",
+    ".DS_Store",
 ];
 
 const MAX_READ_BYTES: usize = 160_000;
@@ -145,7 +162,11 @@ impl WorkspaceTools {
     }
 
     fn resolve(&self, relative: &str) -> Result<PathBuf, String> {
-        let raw = if relative.trim().is_empty() { "." } else { relative.trim() };
+        let raw = if relative.trim().is_empty() {
+            "."
+        } else {
+            relative.trim()
+        };
         let candidate = crate::config::expand_tilde(raw);
         let resolved = if candidate.is_absolute() {
             candidate
@@ -168,7 +189,49 @@ impl WorkspaceTools {
         {
             return Err(t(self.language, "tool.err_git_dir", &[]));
         }
-        Ok(resolved)
+        self.ensure_within_root(raw, &resolved)
+    }
+
+    /// Re-resolve the path through the filesystem so a symlink inside the
+    /// workspace cannot be used to read or write outside of it. The deepest
+    /// existing ancestor is canonicalized (the tail may not exist yet, e.g.
+    /// for a file about to be created) and containment is re-checked.
+    fn ensure_within_root(&self, raw: &str, resolved: &Path) -> Result<PathBuf, String> {
+        let root_real = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        let mut probe = resolved.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let real = loop {
+            match probe.canonicalize() {
+                Ok(real) => break real,
+                Err(_) => match probe.file_name() {
+                    Some(name) => {
+                        tail.push(name.to_os_string());
+                        if !probe.pop() {
+                            return Ok(resolved.to_path_buf());
+                        }
+                    }
+                    None => return Ok(resolved.to_path_buf()),
+                },
+            }
+        };
+        let mut real = real;
+        for part in tail.into_iter().rev() {
+            real.push(part);
+        }
+        if real != root_real && !real.starts_with(&root_real) {
+            return Err(t(self.language, "tool.err_outside", &[("path", raw)]));
+        }
+        if real
+            .strip_prefix(&root_real)
+            .map(|value| value.components().any(|part| part.as_os_str() == ".git"))
+            .unwrap_or(false)
+        {
+            return Err(t(self.language, "tool.err_git_dir", &[]));
+        }
+        Ok(real)
     }
 
     fn relative(&self, path: &Path) -> String {
@@ -208,14 +271,22 @@ impl WorkspaceTools {
         let suffix = if rows.len() >= limit {
             format!(
                 "\n{}",
-                t(self.language, "tool.tree_limit", &[("limit", &limit.to_string())])
+                t(
+                    self.language,
+                    "tool.tree_limit",
+                    &[("limit", &limit.to_string())]
+                )
             )
         } else {
             String::new()
         };
         ToolOutcome::ok(format!(
             "{}\n{}{}",
-            t(self.language, "tool.tree", &[("path", &self.relative(&target))]),
+            t(
+                self.language,
+                "tool.tree",
+                &[("path", &self.relative(&target))]
+            ),
             rows.join("\n"),
             suffix
         ))
@@ -276,10 +347,7 @@ impl WorkspaceTools {
                 t(
                     self.language,
                     "tool.read_lines",
-                    &[
-                        ("path", path),
-                        ("count", &all_lines.len().to_string()),
-                    ],
+                    &[("path", path), ("count", &all_lines.len().to_string())],
                 ),
             )
         };
@@ -434,9 +502,7 @@ impl WorkspaceTools {
                 )
             ));
         }
-        let code = output
-            .and_then(|output| output.status.code())
-            .unwrap_or(-1);
+        let code = output.and_then(|output| output.status.code()).unwrap_or(-1);
         let body = if text.trim().is_empty() {
             t(self.language, "tool.no_output", &[])
         } else {
@@ -478,17 +544,17 @@ impl WorkspaceTools {
         };
         match name {
             "list_files" => {
-                let path = if string("path").is_empty() { ".".to_string() } else { string("path") };
+                let path = if string("path").is_empty() {
+                    ".".to_string()
+                } else {
+                    string("path")
+                };
                 self.list_files(&path, number("depth", 3), number("limit", 250))
             }
             "read_file" => self.read_file(&string("path"), number("start", 1), number("end", 0)),
             "write_file" => self.write_file(&string("path"), &string("content")),
             "run_shell_command" => self.run_shell_command(&string("command")),
-            other => ToolOutcome::fail(t(
-                self.language,
-                "tool.err_unknown",
-                &[("name", other)],
-            )),
+            other => ToolOutcome::fail(t(self.language, "tool.err_unknown", &[("name", other)])),
         }
     }
 }
@@ -500,19 +566,26 @@ fn walk(directory: &Path, level: usize, max_depth: usize, limit: usize, rows: &m
     let Ok(read_dir) = std::fs::read_dir(directory) else {
         return;
     };
-    let mut entries: Vec<PathBuf> = read_dir.filter_map(|entry| entry.ok()).map(|entry| entry.path()).collect();
+    let mut entries: Vec<PathBuf> = read_dir
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
     entries.sort_by(|left, right| {
         let left_dir = left.is_dir();
         let right_dir = right.is_dir();
-        right_dir
-            .cmp(&left_dir)
-            .then_with(|| {
-                left.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .cmp(&right.file_name().unwrap_or_default().to_string_lossy().to_lowercase())
-            })
+        right_dir.cmp(&left_dir).then_with(|| {
+            left.file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_lowercase()
+                .cmp(
+                    &right
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_lowercase(),
+                )
+        })
     });
     for entry in entries {
         if rows.len() >= limit {
@@ -580,18 +653,16 @@ fn is_dangerous(command: &str) -> bool {
         let recursive = flags
             .iter()
             .any(|flag| flag.contains('r') || flag.contains("recursive"));
-        let force = flags.iter().any(|flag| flag.contains('f') || flag.contains("force"));
+        let force = flags
+            .iter()
+            .any(|flag| flag.contains('f') || flag.contains("force"));
         if recursive && force {
             return true;
         }
     }
     // `curl ... | sh`
-    if (lowered.contains("curl") || lowered.contains("wget"))
+    (lowered.contains("curl") || lowered.contains("wget"))
         && (lowered.contains("| sh") || lowered.contains("| bash") || lowered.contains("|sh"))
-    {
-        return true;
-    }
-    false
 }
 
 /// JSON schemas of the tools exposed to the model.
@@ -721,13 +792,32 @@ mod tests {
         std::fs::remove_dir_all(root).ok();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_escapes_out_of_the_workspace() {
+        let root = scratch();
+        let outside = std::env::temp_dir().join(format!("cascade-out-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+        let mut tools = WorkspaceTools::new(&root, 10, Language::En);
+        assert!(!tools.read_file("escape/secret.txt", 1, 0).ok);
+        assert!(!tools.write_file("escape/evil.txt", "nope").ok);
+        assert!(!tools.list_files("escape", 1, 10).ok);
+        std::fs::remove_dir_all(root).ok();
+        std::fs::remove_dir_all(outside).ok();
+    }
+
     #[test]
     fn blocks_dangerous_commands() {
         let root = scratch();
         let tools = WorkspaceTools::new(&root, 5, Language::En);
         assert!(!tools.run_shell_command("sudo rm -rf /").ok);
         assert!(!tools.run_shell_command("rm -rf src").ok);
-        assert!(tools.run_shell_command("echo hello").output.contains("hello"));
+        assert!(tools
+            .run_shell_command("echo hello")
+            .output
+            .contains("hello"));
         std::fs::remove_dir_all(root).ok();
     }
 }

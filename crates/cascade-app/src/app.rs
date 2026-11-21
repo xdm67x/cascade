@@ -12,13 +12,13 @@ use gpui_kit::*;
 
 use cascade_core::config::{AppPaths, ConfigManager};
 use cascade_core::db::{Database, TicketPatch};
-use cascade_core::i18n::{Language, t};
+use cascade_core::i18n;
+use cascade_core::i18n::{t, Language};
 use cascade_core::models::{
     Edge, FlowState, LogEntry, LogLevel, Project, Role, Stats, Status, Ticket,
 };
 use cascade_core::orchestrator::Orchestrator;
 use cascade_core::theme as th;
-use cascade_core::i18n;
 
 use crate::forms::{NewProjectForm, NewTicketForm, SettingsForm};
 use crate::widgets::*;
@@ -274,15 +274,13 @@ impl Cascade {
     }
 
     fn start_polling(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(350))
-                    .await;
-                let alive = this.update(cx, |this, cx| this.poll(cx)).is_ok();
-                if !alive {
-                    break;
-                }
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let alive = this.update(cx, |this, cx| this.poll(cx)).is_ok();
+            if !alive {
+                break;
             }
         })
         .detach();
@@ -835,10 +833,11 @@ impl Cascade {
             )
             .child(project_button)
             .child(
-                icon_button("add-project", IconName::FolderPlus, th::FAINT, cx)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                icon_button("add-project", IconName::FolderPlus, th::FAINT, cx).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.open_modal(Modal::NewProject, cx);
-                    })),
+                    }),
+                ),
             )
             .child(v_divider(26.0))
             .child(
@@ -876,11 +875,11 @@ impl Cascade {
             .child(pill)
             .child(run_button)
             .child(
-                icon_button("settings", IconName::Settings, th::MUTED, cx).on_click(
-                    cx.listener(|this, _, window, cx| {
+                icon_button("settings", IconName::Settings, th::MUTED, cx).on_click(cx.listener(
+                    |this, _, window, cx| {
                         this.open_settings(window, cx);
-                    }),
-                ),
+                    },
+                )),
             )
             .child(
                 ghost_button(
@@ -919,21 +918,13 @@ impl Cascade {
         }
         let (title, subtitle, width) = match &modal {
             Modal::NewTicket => (self.tr("ticket.title"), self.tr("ticket.subtitle"), 560.0),
-            Modal::NewProject => (
-                self.tr("project.title"),
-                self.tr("project.subtitle"),
-                560.0,
-            ),
+            Modal::NewProject => (self.tr("project.title"), self.tr("project.subtitle"), 560.0),
             Modal::Settings => (
                 self.tr("settings.title"),
                 self.tr("settings.subtitle"),
                 640.0,
             ),
-            Modal::ConfirmDelete(_) => (
-                self.tr("drawer.delete_title"),
-                String::new(),
-                430.0,
-            ),
+            Modal::ConfirmDelete(_) => (self.tr("drawer.delete_title"), String::new(), 430.0),
         };
         let body: AnyElement = match modal {
             Modal::NewTicket => self.new_ticket_body(cx),

@@ -8,8 +8,8 @@ use cascade_core::i18n::{status_label, t};
 use cascade_core::models::{Status, Ticket};
 use cascade_core::theme as th;
 
-use crate::widgets::*;
 use crate::app::Cascade;
+use crate::widgets::*;
 
 /// Payload dragged between columns.
 #[derive(Clone)]
@@ -298,13 +298,11 @@ impl Cascade {
             .items_center()
             .gap(px(6.0))
             .min_w(px(0.0))
-            .child(
-                div()
-                    .flex_shrink_1()
-                    .min_w(px(0.0))
-                    .truncate()
-                    .child(mono(ticket.code.clone(), 10.5, th::FAINT)),
-            )
+            .child(div().flex_shrink_1().min_w(px(0.0)).truncate().child(mono(
+                ticket.code.clone(),
+                10.5,
+                th::FAINT,
+            )))
             .child(div().flex_1());
         if ticket.status == Status::Running {
             head = head.child(
@@ -432,11 +430,7 @@ impl Cascade {
                 rgb(th::BORDER)
             })
             .cursor_pointer()
-            .hover(|style| {
-                style
-                    .border_color(rgb(0x343B4C))
-                    .bg(rgb(th::SURFACE_2))
-            })
+            .hover(|style| style.border_color(rgb(0x343B4C)).bg(rgb(th::SURFACE_2)))
             .on_drag(drag_payload, move |drag: &TicketDrag, position, _, cx| {
                 let code = drag.code.clone();
                 let title = drag.title.clone();

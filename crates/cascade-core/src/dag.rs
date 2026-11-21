@@ -63,7 +63,10 @@ pub type Parents = BTreeMap<i64, BTreeSet<i64>>;
 pub fn build_parents(edges: &[Edge]) -> Parents {
     let mut parents: Parents = BTreeMap::new();
     for (ticket_id, depends_on_id) in edges {
-        parents.entry(*ticket_id).or_default().insert(*depends_on_id);
+        parents
+            .entry(*ticket_id)
+            .or_default()
+            .insert(*depends_on_id);
     }
     parents
 }
@@ -71,7 +74,10 @@ pub fn build_parents(edges: &[Edge]) -> Parents {
 pub fn build_children(edges: &[Edge]) -> Parents {
     let mut children: Parents = BTreeMap::new();
     for (ticket_id, depends_on_id) in edges {
-        children.entry(*depends_on_id).or_default().insert(*ticket_id);
+        children
+            .entry(*depends_on_id)
+            .or_default()
+            .insert(*ticket_id);
     }
     children
 }
@@ -417,11 +423,7 @@ pub fn layout(ids: &[i64], edges: &[Edge]) -> GraphLayout {
             })
         })
         .collect();
-    nodes.sort_by(|left, right| {
-        left.rank
-            .cmp(&right.rank)
-            .then(left.y.total_cmp(&right.y))
-    });
+    nodes.sort_by(|left, right| left.rank.cmp(&right.rank).then(left.y.total_cmp(&right.y)));
 
     let by_id: HashMap<i64, &GraphNode> = nodes.iter().map(|node| (node.id, node)).collect();
     let mut routed: Vec<GraphEdge> = Vec::with_capacity(pairs.len());
@@ -525,7 +527,10 @@ mod tests {
     fn detects_cycle_path() {
         let cycle = detect_cycle(&[1, 2, 3], &[(2, 1), (3, 2), (1, 3)]).unwrap();
         assert_eq!(cycle.first(), cycle.last());
-        assert_eq!(cycle.iter().copied().collect::<BTreeSet<_>>(), BTreeSet::from([1, 2, 3]));
+        assert_eq!(
+            cycle.iter().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([1, 2, 3])
+        );
     }
 
     #[test]
@@ -567,7 +572,10 @@ mod tests {
     #[test]
     fn critical_path_is_the_longest_chain() {
         let data = tickets(&[Status::Done, Status::Done, Status::Ready, Status::Ready]);
-        assert_eq!(critical_path(&data, &[(2, 1), (3, 2), (3, 1)]), vec![1, 2, 3]);
+        assert_eq!(
+            critical_path(&data, &[(2, 1), (3, 2), (3, 1)]),
+            vec![1, 2, 3]
+        );
     }
 
     #[test]
@@ -586,8 +594,8 @@ mod tests {
         assert_eq!(graph.nodes.len(), 4);
         for edge in &graph.edges {
             assert!(
-                by_id[&edge.parent].rank < by_id[&edge.child].rank ||
-                    by_id[&edge.parent].x < by_id[&edge.child].x,
+                by_id[&edge.parent].rank < by_id[&edge.child].rank
+                    || by_id[&edge.parent].x < by_id[&edge.child].x,
                 "parents must sit left of their children"
             );
         }
@@ -642,6 +650,9 @@ mod tests {
     fn layout_survives_a_cycle() {
         let graph = layout(&[1, 2], &[(1, 2), (2, 1)]);
         assert_eq!(graph.nodes.len(), 2);
-        assert!(graph.nodes.iter().all(|node| node.x.is_finite() && node.y.is_finite()));
+        assert!(graph
+            .nodes
+            .iter()
+            .all(|node| node.x.is_finite() && node.y.is_finite()));
     }
 }

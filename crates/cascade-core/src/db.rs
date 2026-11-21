@@ -10,11 +10,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::config::{AppConfig, AppPaths, ConfigManager, expand_tilde};
+use crate::config::{expand_tilde, AppConfig, AppPaths, ConfigManager};
 use crate::dag;
-use crate::i18n::{Language, status_label, t};
+use crate::i18n::{status_label, t, Language};
 use crate::models::{Edge, LogEntry, LogLevel, Project, Role, Stats, Status, Ticket, TicketRef};
 use crate::worktrees;
 
@@ -63,7 +63,11 @@ pub fn parse_timestamp(value: &str) -> Option<DateTime<Utc>> {
     if trimmed.is_empty() {
         return None;
     }
-    for format in ["%Y-%m-%d %H:%M:%S%.6f", "%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"] {
+    for format in [
+        "%Y-%m-%d %H:%M:%S%.6f",
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+    ] {
         if let Ok(parsed) = NaiveDateTime::parse_from_str(trimmed, format) {
             return Some(Utc.from_utc_datetime(&parsed));
         }
@@ -145,11 +149,13 @@ impl Database {
     pub fn open(paths: AppPaths, config: Arc<ConfigManager>, seed: bool) -> Result<Arc<Database>> {
         paths.ensure().ok();
         if let Some(parent) = paths.database().parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = crate::config::ensure_private_dir(parent);
         }
         let conn = Connection::open(paths.database())?;
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
-        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+        )?;
         conn.execute_batch(SCHEMA)?;
 
         let db = Arc::new(Database {
@@ -300,11 +306,17 @@ impl Database {
             Some(id) => self.get_project(id)?,
             None => None,
         };
-        self.config.update(|config| config.active_project_id = project.as_ref().map(|p| p.id));
+        self.config
+            .update(|config| config.active_project_id = project.as_ref().map(|p| p.id));
         Ok(project)
     }
 
-    fn next_project_key(&self, conn: &Connection, preferred: Option<&str>, name: &str) -> Result<String> {
+    fn next_project_key(
+        &self,
+        conn: &Connection,
+        preferred: Option<&str>,
+        name: &str,
+    ) -> Result<String> {
         let base: String = preferred
             .unwrap_or(name)
             .chars()
@@ -314,7 +326,11 @@ impl Database {
             .chars()
             .take(6)
             .collect();
-        let base = if base.is_empty() { "PROJ".to_string() } else { base };
+        let base = if base.is_empty() {
+            "PROJ".to_string()
+        } else {
+            base
+        };
         let mut existing: BTreeSet<String> = BTreeSet::new();
         {
             let mut statement = conn.prepare("SELECT key FROM projects")?;
@@ -355,7 +371,10 @@ impl Database {
                 DbError::message(t(
                     language,
                     "error.mkdir",
-                    &[("path", &root.display().to_string()), ("error", &error.to_string())],
+                    &[
+                        ("path", &root.display().to_string()),
+                        ("error", &error.to_string()),
+                    ],
                 ))
             })?;
         }
@@ -369,10 +388,15 @@ impl Database {
         let root = root.canonicalize().unwrap_or(root);
 
         if init_git && !worktrees::is_repository(&root) {
-            worktrees::init_repository(&root, language).map_err(|error| DbError::message(error.0))?;
+            worktrees::init_repository(&root, language)
+                .map_err(|error| DbError::message(error.0))?;
         }
         let is_repo = worktrees::is_repository(&root);
-        let default_branch = if is_repo { worktrees::default_branch(&root) } else { String::new() };
+        let default_branch = if is_repo {
+            worktrees::default_branch(&root)
+        } else {
+            String::new()
+        };
 
         let root_string = root.display().to_string();
         let project_id = self.with_conn(|conn| {
@@ -391,7 +415,9 @@ impl Database {
             )?;
             Ok(conn.last_insert_rowid())
         })?;
-        let project = self.get_project(project_id)?.expect("project just inserted");
+        let project = self
+            .get_project(project_id)?
+            .expect("project just inserted");
         self.set_active_project(Some(project.id))?;
         Ok(project)
     }
@@ -438,7 +464,8 @@ impl Database {
                         "SELECT d.ticket_id, d.depends_on_id FROM dependencies d
                          JOIN tickets t ON t.id = d.ticket_id WHERE t.project_id = ?1",
                     )?;
-                    let rows = statement.query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                    let rows =
+                        statement.query_map(params![id], |row| Ok((row.get(0)?, row.get(1)?)))?;
                     for row in rows {
                         edges.push(row?);
                     }
@@ -479,9 +506,8 @@ impl Database {
         };
         match project_id {
             Some(id) => {
-                let mut statement = conn.prepare(
-                    "SELECT id, code, title, status FROM tickets WHERE project_id = ?1",
-                )?;
+                let mut statement = conn
+                    .prepare("SELECT id, code, title, status FROM tickets WHERE project_id = ?1")?;
                 let rows = statement.query_map(params![id], |row| {
                     Ok(TicketRef {
                         id: row.get(0)?,
@@ -515,9 +541,8 @@ impl Database {
             let refs = self.refs(conn, project_id)?;
             let mut tickets = Vec::new();
             let mut statement = match project_id {
-                Some(_) => conn.prepare(
-                    "SELECT * FROM tickets WHERE project_id = ?1 ORDER BY position, id",
-                )?,
+                Some(_) => conn
+                    .prepare("SELECT * FROM tickets WHERE project_id = ?1 ORDER BY position, id")?,
                 None => conn.prepare("SELECT * FROM tickets ORDER BY position, id")?,
             };
             let rows = match project_id {
@@ -543,9 +568,11 @@ impl Database {
     pub fn get_ticket(&self, ticket_id: i64) -> Result<Option<Ticket>> {
         let project_id = self.with_conn(|conn| {
             let value: Option<Option<i64>> = conn
-                .query_row("SELECT project_id FROM tickets WHERE id = ?1", params![ticket_id], |row| {
-                    row.get(0)
-                })
+                .query_row(
+                    "SELECT project_id FROM tickets WHERE id = ?1",
+                    params![ticket_id],
+                    |row| row.get(0),
+                )
                 .optional()?;
             Ok(value.flatten())
         })?;
@@ -558,7 +585,11 @@ impl Database {
         self.with_conn(|conn| {
             let refs = self.refs(conn, Some(project_id))?;
             let ticket = conn
-                .query_row("SELECT * FROM tickets WHERE id = ?1", params![ticket_id], ticket_from_row)
+                .query_row(
+                    "SELECT * FROM tickets WHERE id = ?1",
+                    params![ticket_id],
+                    ticket_from_row,
+                )
                 .optional()?;
             Ok(ticket.map(|mut ticket| {
                 ticket.parents = parents
@@ -606,7 +637,11 @@ impl Database {
     ) -> Result<Ticket> {
         let language = self.language();
         let Some(project_id) = project_id.or(self.config.get().active_project_id) else {
-            return Err(DbError::message(t(language, "error.no_active_project", &[])));
+            return Err(DbError::message(t(
+                language,
+                "error.no_active_project",
+                &[],
+            )));
         };
         let Some(project) = self.get_project(project_id)? else {
             return Err(DbError::message(t(language, "error.project_missing", &[])));
@@ -648,9 +683,7 @@ impl Database {
             ),
             "",
         )?;
-        Ok(self
-            .get_ticket(ticket_id)?
-            .expect("ticket just inserted"))
+        Ok(self.get_ticket(ticket_id)?.expect("ticket just inserted"))
     }
 
     pub fn update_ticket(&self, ticket_id: i64, patch: &TicketPatch) -> Result<Option<Ticket>> {
@@ -681,7 +714,9 @@ impl Database {
             }
             if let Some(files) = &patch.changed_files {
                 assignments.push("changed_files = ?".to_string());
-                values.push(Box::new(serde_json::to_string(files).unwrap_or_else(|_| "[]".into())));
+                values.push(Box::new(
+                    serde_json::to_string(files).unwrap_or_else(|_| "[]".into()),
+                ));
             }
             if let Some(position) = patch.position {
                 assignments.push("position = ?".to_string());
@@ -692,7 +727,8 @@ impl Database {
             values.push(Box::new(ticket_id));
 
             let sql = format!("UPDATE tickets SET {} WHERE id = ?", assignments.join(", "));
-            let params: Vec<&dyn rusqlite::ToSql> = values.iter().map(|value| value.as_ref()).collect();
+            let params: Vec<&dyn rusqlite::ToSql> =
+                values.iter().map(|value| value.as_ref()).collect();
             conn.execute(&sql, params.as_slice())?;
             Ok(())
         })?;
@@ -734,7 +770,10 @@ impl Database {
                 "DELETE FROM dependencies WHERE ticket_id = ?1 OR depends_on_id = ?1",
                 params![ticket_id],
             )?;
-            conn.execute("DELETE FROM run_logs WHERE ticket_id = ?1", params![ticket_id])?;
+            conn.execute(
+                "DELETE FROM run_logs WHERE ticket_id = ?1",
+                params![ticket_id],
+            )?;
             conn.execute("DELETE FROM tickets WHERE id = ?1", params![ticket_id])?;
             Ok(())
         })
@@ -762,7 +801,11 @@ impl Database {
                     None => {
                         return Ok((
                             false,
-                            t(language, "error.dep_missing", &[("ids", &parent.to_string())]),
+                            t(
+                                language,
+                                "error.dep_missing",
+                                &[("ids", &parent.to_string())],
+                            ),
                         ));
                     }
                     Some(found) if found.project_id != ticket.project_id => {
@@ -819,7 +862,12 @@ impl Database {
         })?;
 
         if wanted.is_empty() {
-            self.add_log(ticket_id, LogLevel::Info, &t(language, "log.deps_cleared", &[]), "")?;
+            self.add_log(
+                ticket_id,
+                LogLevel::Info,
+                &t(language, "log.deps_cleared", &[]),
+                "",
+            )?;
         } else {
             let ids = wanted
                 .iter()
@@ -840,7 +888,13 @@ impl Database {
     // Logs
     // ------------------------------------------------------------------ //
 
-    pub fn add_log(&self, ticket_id: i64, level: LogLevel, message: &str, run_id: &str) -> Result<()> {
+    pub fn add_log(
+        &self,
+        ticket_id: i64,
+        level: LogLevel,
+        message: &str,
+        run_id: &str,
+    ) -> Result<()> {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO run_logs (ticket_id, level, message, run_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -876,7 +930,10 @@ impl Database {
 
     pub fn clear_logs(&self, ticket_id: i64) -> Result<()> {
         self.with_conn(|conn| {
-            conn.execute("DELETE FROM run_logs WHERE ticket_id = ?1", params![ticket_id])?;
+            conn.execute(
+                "DELETE FROM run_logs WHERE ticket_id = ?1",
+                params![ticket_id],
+            )?;
             Ok(())
         })
     }
@@ -990,7 +1047,8 @@ impl Database {
                     .file_name()
                     .map(|value| value.to_string_lossy().into_owned())
                     .unwrap_or_else(|| t(language, "error.imported_project", &[]));
-                match self.create_project(&name, &workspace.display().to_string(), None, false, "") {
+                match self.create_project(&name, &workspace.display().to_string(), None, false, "")
+                {
                     Ok(project) => project,
                     Err(_) => return Ok(()),
                 }
@@ -1154,16 +1212,36 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         let db = database();
         let project = db
-            .create_project("Cascade API", &repo.display().to_string(), Some("API"), true, "")
+            .create_project(
+                "Cascade API",
+                &repo.display().to_string(),
+                Some("API"),
+                true,
+                "",
+            )
             .unwrap();
         assert_eq!(project.key, "API");
         assert!(!project.default_branch.is_empty());
 
         let first = db
-            .create_ticket(Some(project.id), "First", "intent", Role::Coder, Status::Backlog, "")
+            .create_ticket(
+                Some(project.id),
+                "First",
+                "intent",
+                Role::Coder,
+                Status::Backlog,
+                "",
+            )
             .unwrap();
         let second = db
-            .create_ticket(Some(project.id), "Second", "", Role::Architect, Status::Ready, "")
+            .create_ticket(
+                Some(project.id),
+                "Second",
+                "",
+                Role::Architect,
+                Status::Ready,
+                "",
+            )
             .unwrap();
         assert_eq!(first.code, "API-1");
         assert_eq!(second.code, "API-2");
@@ -1186,10 +1264,22 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cascade-cycle-{}", uuid::Uuid::new_v4()));
         let db = database();
         let project = db
-            .create_project("P", &dir.join("a").display().to_string(), Some("P"), true, "")
+            .create_project(
+                "P",
+                &dir.join("a").display().to_string(),
+                Some("P"),
+                true,
+                "",
+            )
             .unwrap();
         let other = db
-            .create_project("O", &dir.join("b").display().to_string(), Some("O"), true, "")
+            .create_project(
+                "O",
+                &dir.join("b").display().to_string(),
+                Some("O"),
+                true,
+                "",
+            )
             .unwrap();
         let a = db
             .create_ticket(Some(project.id), "A", "", Role::Coder, Status::Backlog, "")

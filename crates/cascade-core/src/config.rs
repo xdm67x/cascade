@@ -115,7 +115,24 @@ impl AppPaths {
     }
 
     pub fn ensure(&self) -> std::io::Result<()> {
-        fs::create_dir_all(&self.home)
+        ensure_private_dir(&self.home)
+    }
+}
+
+/// Create a directory (recursively) readable only by the current user:
+/// it holds the database, worktrees and a config that can contain an API key.
+pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(path)
     }
 }
 
@@ -294,11 +311,28 @@ fn read_config(path: &Path) -> Option<AppConfig> {
 
 fn write_config(path: &Path, config: &AppConfig) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_private_dir(parent)?;
     }
     let body = serde_json::to_string_pretty(config)?;
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, body)?;
+    // The temp file holds the API key too: create it with 0600 so the secret
+    // is never briefly world-readable between write and rename.
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, body)?;
+    }
     fs::rename(&tmp, path)?;
     #[cfg(unix)]
     {

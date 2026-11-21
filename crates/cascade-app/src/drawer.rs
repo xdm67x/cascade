@@ -1,8 +1,8 @@
 //! Right drawer: spec editing & links, live agent console, result & files.
 
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 
@@ -10,8 +10,8 @@ use cascade_core::i18n::{status_label, t};
 use cascade_core::models::{LogLevel, Role, Status, Ticket};
 use cascade_core::theme as th;
 
-use crate::widgets::*;
 use crate::app::{Cascade, DrawerTab};
+use crate::widgets::*;
 
 fn fmt_date(value: Option<chrono::DateTime<chrono::Utc>>) -> String {
     match value {
@@ -57,7 +57,10 @@ impl Cascade {
         let tab = self.tab;
 
         let mut actions = div().flex().items_center().gap(px(2.0));
-        if matches!(ticket.status, Status::Backlog | Status::Spec | Status::Ready) {
+        if matches!(
+            ticket.status,
+            Status::Backlog | Status::Spec | Status::Ready
+        ) {
             let id = ticket.id;
             actions = actions.child(
                 icon_button("drawer-run", IconName::Play, th::ACCENT_SOFT, cx)
@@ -67,16 +70,15 @@ impl Cascade {
         let id = ticket.id;
         actions = actions
             .child(
-                icon_button("drawer-delete", IconName::Trash, th::FAINT, cx).on_click(
-                    cx.listener(move |this, _, _, cx| {
+                icon_button("drawer-delete", IconName::Trash, th::FAINT, cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
                         this.open_modal(crate::app::Modal::ConfirmDelete(id), cx);
-                    }),
-                ),
+                    },
+                )),
             )
             .child(
-                icon_button("drawer-close", IconName::X, th::MUTED, cx).on_click(
-                    cx.listener(|this, _, window, cx| this.select(None, window, cx)),
-                ),
+                icon_button("drawer-close", IconName::X, th::MUTED, cx)
+                    .on_click(cx.listener(|this, _, window, cx| this.select(None, window, cx))),
             );
 
         let mut meta = div()
@@ -212,9 +214,21 @@ impl Cascade {
     fn tab_bar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.tab;
         let tabs = [
-            (DrawerTab::Spec, IconName::FileText, self.tr("drawer.tab_spec")),
-            (DrawerTab::Console, IconName::Terminal, self.tr("drawer.tab_console")),
-            (DrawerTab::Result, IconName::CheckCheck, self.tr("drawer.tab_result")),
+            (
+                DrawerTab::Spec,
+                IconName::FileText,
+                self.tr("drawer.tab_spec"),
+            ),
+            (
+                DrawerTab::Console,
+                IconName::Terminal,
+                self.tr("drawer.tab_console"),
+            ),
+            (
+                DrawerTab::Result,
+                IconName::CheckCheck,
+                self.tr("drawer.tab_result"),
+            ),
         ];
         let mut row = div()
             .flex()
@@ -290,15 +304,13 @@ impl Cascade {
                 let id = *id;
                 let checked = *checked;
                 let view = view.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(label.clone())
-                        .checked(checked)
-                        .on_click(move |_, _window, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.toggle_dependency(selected_id, id, checked, cx);
-                            });
-                        }),
-                );
+                menu = menu.item(PopupMenuItem::new(label.clone()).checked(checked).on_click(
+                    move |_, _window, cx: &mut App| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.toggle_dependency(selected_id, id, checked, cx);
+                        });
+                    },
+                ));
             }
             menu
         });
@@ -338,7 +350,11 @@ impl Cascade {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .child(Icon::new(IconName::Lock).size(px(12.0)).text_color(rgb(th::DANGER)))
+                    .child(
+                        Icon::new(IconName::Lock)
+                            .size(px(12.0))
+                            .text_color(rgb(th::DANGER)),
+                    )
                     .child(
                         div()
                             .text_size(px(11.0))
@@ -388,10 +404,15 @@ impl Cascade {
                 )
                 .child(div().flex_1())
                 .child(
-                    ghost_button("save-spec", self.tr("common.save"), Some(IconName::Save), cx)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_ticket(cx);
-                        })),
+                    ghost_button(
+                        "save-spec",
+                        self.tr("common.save"),
+                        Some(IconName::Save),
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.save_ticket(cx);
+                    })),
                 ),
         );
 
@@ -481,11 +502,11 @@ impl Cascade {
                     .gap(px(4.0))
                     .text_size(px(11.6))
                     .text_color(rgb(log_color(level)))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .child(mono(log_prefix(level), 11.6, log_color(level))),
-                    )
+                    .child(div().flex_shrink_0().child(mono(
+                        log_prefix(level),
+                        11.6,
+                        log_color(level),
+                    )))
                     .child(
                         div()
                             .text_size(px(11.6))
@@ -523,9 +544,8 @@ impl Cascade {
                             .child(self.tr("drawer.autoscroll")),
                     )
                     .child(
-                        icon_button("clear-console", IconName::Trash, th::FAINT, cx).on_click(
-                            cx.listener(|this, _, _, cx| this.clear_logs(cx)),
-                        ),
+                        icon_button("clear-console", IconName::Trash, th::FAINT, cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.clear_logs(cx))),
                     ),
             )
             .child(
@@ -562,34 +582,26 @@ impl Cascade {
                 div()
                     .flex()
                     .gap(px(8.0))
-                    .child(
-                        div().flex_1().min_w(px(0.0)).child(stat_chip(
-                            status_label(language, ticket.status.as_str()),
-                            self.tr("drawer.stat_status"),
-                            ticket.status.color(),
-                        )),
-                    )
-                    .child(
-                        div().flex_1().min_w(px(0.0)).child(stat_chip(
-                            ticket.changed_files.len().to_string(),
-                            self.tr("drawer.stat_files"),
-                            th::TEXT,
-                        )),
-                    )
-                    .child(
-                        div().flex_1().min_w(px(0.0)).child(stat_chip(
-                            truncate_chars(&fmt_date(ticket.started_at), 12),
-                            self.tr("drawer.stat_start"),
-                            th::MUTED,
-                        )),
-                    )
-                    .child(
-                        div().flex_1().min_w(px(0.0)).child(stat_chip(
-                            truncate_chars(&fmt_date(ticket.finished_at), 12),
-                            self.tr("drawer.stat_end"),
-                            th::MUTED,
-                        )),
-                    ),
+                    .child(div().flex_1().min_w(px(0.0)).child(stat_chip(
+                        status_label(language, ticket.status.as_str()),
+                        self.tr("drawer.stat_status"),
+                        ticket.status.color(),
+                    )))
+                    .child(div().flex_1().min_w(px(0.0)).child(stat_chip(
+                        ticket.changed_files.len().to_string(),
+                        self.tr("drawer.stat_files"),
+                        th::TEXT,
+                    )))
+                    .child(div().flex_1().min_w(px(0.0)).child(stat_chip(
+                        truncate_chars(&fmt_date(ticket.started_at), 12),
+                        self.tr("drawer.stat_start"),
+                        th::MUTED,
+                    )))
+                    .child(div().flex_1().min_w(px(0.0)).child(stat_chip(
+                        truncate_chars(&fmt_date(ticket.finished_at), 12),
+                        self.tr("drawer.stat_end"),
+                        th::MUTED,
+                    ))),
             );
 
         if !ticket.worktree_branch.is_empty() || !ticket.worktree_path.is_empty() {
@@ -699,8 +711,13 @@ impl Cascade {
                         ),
                     )
                     .child(
-                        ghost_button("reject-work", self.tr("drawer.reject"), Some(IconName::Undo2), cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.reject_work(cx))),
+                        ghost_button(
+                            "reject-work",
+                            self.tr("drawer.reject"),
+                            Some(IconName::Undo2),
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.reject_work(cx))),
                     ),
             );
         }
