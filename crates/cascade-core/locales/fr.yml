@@ -237,8 +237,6 @@
 "settings.language": "Langue"
 "settings.language_hint": "L'interface se recharge quand la langue change."
 "settings.parallel": "Agents parallèles"
-"settings.projects": "Projets"
-"settings.projects_hint": "Les projets et leurs worktrees se gèrent depuis le sélecteur en haut de l'écran."
 "settings.saved": "Configuration enregistrée"
 "settings.stored": "Stocké dans ~/.cascade/config.json"
 "settings.subtitle": "Langue, harness d'agents et politique d'exécution."

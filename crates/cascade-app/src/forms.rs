@@ -544,13 +544,6 @@ impl Cascade {
                     ),
             )
             .child(divider())
-            .child(section_label(self.tr("settings.projects")))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(th::FAINT))
-                    .child(self.tr("settings.projects_hint")),
-            )
             .child(
                 div()
                     .text_size(px(11.0))
