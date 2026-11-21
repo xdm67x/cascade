@@ -67,6 +67,14 @@ impl Orchestrator {
         state
     }
 
+    /// Project targeted by the current flow, `None` when no flow is running.
+    pub fn flow_project_id(&self) -> Option<i64> {
+        self.state
+            .lock()
+            .expect("flow state poisoned")
+            .project_id
+    }
+
     pub fn running(&self) -> bool {
         self.flow
             .lock()
@@ -138,6 +146,7 @@ impl Orchestrator {
             running: true,
             stopping: false,
             active: Vec::new(),
+            project_id: Some(project.id),
             message: t(language, "flow.running_for", &[("key", &project.key)]),
         };
 
@@ -176,6 +185,7 @@ impl Orchestrator {
             running: false,
             stopping: false,
             active: Vec::new(),
+            project_id: None,
             message: t(language, "flow.stopped", &[]),
         };
         (true, t(language, "flow.stopped", &[]))
@@ -343,6 +353,7 @@ impl Orchestrator {
         if let Ok(mut state) = self.state.lock() {
             state.stopping = false;
             state.running = false;
+            state.project_id = None;
         }
     }
 

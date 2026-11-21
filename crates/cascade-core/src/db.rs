@@ -422,6 +422,24 @@ impl Database {
         Ok(project)
     }
 
+    /// Delete a project and everything attached to it.
+    ///
+    /// The `projects` row is removed; the `ON DELETE CASCADE` foreign keys
+    /// take care of its tickets, their dependencies and their run logs. When
+    /// `remove_worktrees` is set, every worktree registered on the project
+    /// repository is force-removed (`git worktree remove --force` + `prune`),
+    /// whether or not a ticket still references it; the git repository itself
+    /// is **never** modified and the local `cascade/<code>` branches are kept,
+    /// so no ticket work is lost.
+    ///
+    /// After the worktrees are gone, the default worktree base folder
+    /// (`~/.cascade/worktrees/<key>`) is pruned when it is empty and lives
+    /// under the Cascade home; a custom `worktree_root` pointing anywhere else
+    /// is never touched. Failures of the filesystem cleanup are silent: the
+    /// deletion itself is what matters and the poller reconciles the UI.
+    ///
+    /// Returns `true` when the project existed and was deleted, `false` when
+    /// it was already gone.
     pub fn delete_project(&self, project_id: i64, remove_worktrees: bool) -> Result<bool> {
         let Some(project) = self.get_project(project_id)? else {
             return Ok(false);
@@ -433,6 +451,16 @@ impl Database {
         })?;
         if remove_worktrees {
             let language = self.language();
+            // Every worktree registered on the repository goes, whether or not
+            // a ticket still references it (checkouts can outlive their
+            // ticket). `remove_worktree` only ever touches paths git itself
+            // registers on *this* repository, so nothing else can be harmed.
+            for info in worktrees::list_worktrees(&project) {
+                let _ = worktrees::remove_worktree(&project, &info.path, language);
+            }
+            // Stale ticket paths (folder already gone, or no longer
+            // registered) are handled too: `remove_worktree` prunes or
+            // refuses silently.
             for ticket in tickets {
                 if !ticket.worktree_path.is_empty() {
                     let _ = worktrees::remove_worktree(
@@ -442,6 +470,7 @@ impl Database {
                     );
                 }
             }
+            self.prune_worktree_base(&project);
         }
         if self.config.get().active_project_id == Some(project_id) {
             let remaining = self.list_projects()?;
@@ -449,6 +478,31 @@ impl Database {
                 .update(|config| config.active_project_id = remaining.first().map(|p| p.id));
         }
         Ok(true)
+    }
+
+    /// Best-effort removal of the project's default worktree base folder.
+    ///
+    /// Only an **empty** directory located under `paths.worktrees()` may be
+    /// removed (paths are compared canonicalised); a custom `worktree_root`
+    /// defined on the project is never touched, wherever it points.
+    fn prune_worktree_base(&self, project: &Project) {
+        if !project.worktree_root.trim().is_empty() {
+            return;
+        }
+        let base = worktrees::worktree_base(project, &self.paths);
+        let floor = self.paths.worktrees();
+        let (Ok(base), Ok(floor)) = (base.canonicalize(), floor.canonicalize()) else {
+            return;
+        };
+        if !base.starts_with(&floor) || base == floor {
+            return;
+        }
+        let is_empty = std::fs::read_dir(&base)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = std::fs::remove_dir(&base);
+        }
     }
 
     // ------------------------------------------------------------------ //
