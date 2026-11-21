@@ -52,8 +52,8 @@ fn fixture(name: &str, auto_validate: bool) -> Fixture {
     }
 }
 
-fn ready_ticket(db: &Database, project: &Project, title: &str, role: Role) -> Ticket {
-    db.create_ticket(Some(project.id), title, "intent", role, Status::Ready, "")
+fn ready_ticket(db: &Database, project: &Project, title: &str) -> Ticket {
+    db.create_ticket(Some(project.id), title, "intent", Status::Ready, "")
         .unwrap()
 }
 
@@ -81,18 +81,14 @@ fn dry_run_flow_completes_the_dag() {
     let fixture = fixture("dag", true);
     let db = &fixture.db;
 
-    let first = ready_ticket(
-        db,
-        &fixture.project,
-        "Mettre en place un cache Redis",
-        Role::Coder,
-    );
+    let first = ready_ticket(db, &fixture.project, "Mettre en place un cache Redis");
+    // A ticket created in Ready is executed by the Architect, without any choice.
+    assert_eq!(first.agent_role, Role::Architect);
     let second = db
         .create_ticket(
             Some(fixture.project.id),
             "Tests d'intégration du cache",
             "Couvrir hit/miss et TTL",
-            Role::Coder,
             Status::Ready,
             "",
         )
@@ -102,11 +98,11 @@ fn dry_run_flow_completes_the_dag() {
             Some(fixture.project.id),
             "Documenter l'API",
             "Docs du cache",
-            Role::Architect,
             Status::Backlog,
             "",
         )
         .unwrap();
+    assert_eq!(third.agent_role, Role::Spec);
     assert!(db.set_dependencies(second.id, &[first.id]).unwrap().0);
 
     run_flow(&fixture.orchestrator, fixture.project.id);
@@ -128,6 +124,9 @@ fn dry_run_flow_completes_the_dag() {
     );
     // A backlog ticket is not launched by the flow.
     assert_eq!(third.status, Status::Backlog);
+    // The final columns carry their own derived role.
+    assert_eq!(first.agent_role, Role::Reviewer);
+    assert_eq!(second.agent_role, Role::Reviewer);
 
     // Each executed ticket got its own worktree on its own branch.
     assert!(first.worktree_branch.starts_with("cascade/"));
@@ -186,7 +185,6 @@ fn dry_run_flow_creates_pr_reviews_and_merges() {
         &fixture.db,
         &fixture.project,
         "Ajouter un endpoint /metrics",
-        Role::Coder,
     );
 
     run_flow(&fixture.orchestrator, fixture.project.id);
@@ -221,12 +219,7 @@ fn dry_run_flow_creates_pr_reviews_and_merges() {
 #[test]
 fn dry_run_flow_pauses_on_review_then_human_merge() {
     let fixture = fixture("pause", false);
-    let ticket = ready_ticket(
-        &fixture.db,
-        &fixture.project,
-        "Documenter le cache",
-        Role::Architect,
-    );
+    let ticket = ready_ticket(&fixture.db, &fixture.project, "Documenter le cache");
 
     run_flow(&fixture.orchestrator, fixture.project.id);
 
@@ -307,7 +300,7 @@ fn merge_conflict_keeps_the_ticket_in_review() {
             "",
         )
         .unwrap();
-    let ticket = ready_ticket(&db, &project, "Conflicting work", Role::Coder);
+    let ticket = ready_ticket(&db, &project, "Conflicting work");
     db.update_ticket(
         ticket.id,
         &cascade_core::db::TicketPatch {

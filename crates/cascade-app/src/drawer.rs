@@ -7,7 +7,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::*;
 
 use cascade_core::i18n::{status_label, t};
-use cascade_core::models::{LogLevel, PrState, ReviewVerdict, Role, Status, Ticket};
+use cascade_core::models::{LogLevel, PrState, ReviewVerdict, Status, Ticket};
 use cascade_core::theme as th;
 
 use crate::app::{Cascade, DrawerTab};
@@ -315,29 +315,12 @@ impl Cascade {
             menu
         });
 
-        let view = cx.entity().downgrade();
-        let current_role = ticket.agent_role;
-        let role_button = select_field(
-            "role-select",
-            &self.tr("drawer.role"),
-            ticket.agent_role.label(),
-            cx,
-        )
-        .w_full()
-        .dropdown_menu(move |menu, _, _cx| {
-            let mut menu = menu.min_w(px(240.0));
-            for role in Role::ALL {
-                let view = view.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(role.label())
-                        .checked(role == current_role)
-                        .on_click(move |_, _window, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| this.set_role(role, cx));
-                        }),
-                );
-            }
-            menu
-        });
+        // The agent type is derived from the column: read-only, never a choice.
+        let role_note = t(
+            language,
+            "drawer.role_auto",
+            &[("status", &status_label(language, ticket.status.as_str()))],
+        );
 
         let blocked_note = if ticket.blocked() {
             let codes = ticket
@@ -467,8 +450,20 @@ impl Cascade {
                 .child(self.tr("drawer.dep_hint")),
         );
         panel = panel.child(divider());
-        panel = panel.child(section_label(self.tr("drawer.agent")));
-        panel = panel.child(role_button);
+        panel = panel.child(section_label(self.tr("drawer.role")));
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(role_chip(ticket.agent_role))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(th::FAINT))
+                        .child(role_note),
+                ),
+        );
         panel = panel.child(
             primary_button(
                 "validate",

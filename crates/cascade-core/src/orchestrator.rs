@@ -475,6 +475,11 @@ impl Orchestrator {
 
     fn execute_ticket(&self, ticket_id: i64, run_id: String, project: Project) {
         let language = self.language();
+        // The agent type is read here, *before* the ticket moves to Running: the
+        // column it comes from decides who executes it (Ready → Architect,
+        // Review → Reviewer, Spec → Spec). `set_status` below rewrites the
+        // derived role, so re-reading the ticket after it would silently turn
+        // every run into a Coder run — never call `get_ticket` in between.
         let Ok(Some(ticket)) = self.db.get_ticket(ticket_id) else {
             return;
         };

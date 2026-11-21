@@ -15,9 +15,7 @@ use cascade_core::config::{AppPaths, ConfigManager};
 use cascade_core::db::{Database, TicketPatch};
 use cascade_core::i18n;
 use cascade_core::i18n::{t, Language};
-use cascade_core::models::{
-    Edge, FlowState, LogEntry, LogLevel, Project, Role, Stats, Status, Ticket,
-};
+use cascade_core::models::{Edge, FlowState, LogEntry, LogLevel, Project, Stats, Status, Ticket};
 use cascade_core::orchestrator::Orchestrator;
 use cascade_core::theme as th;
 
@@ -716,21 +714,6 @@ impl Cascade {
             Ok((false, message)) => self.toast(message, ToastKind::Negative, cx),
             Err(error) => self.toast(error.to_string(), ToastKind::Negative, cx),
         }
-    }
-
-    pub fn set_role(&mut self, role: Role, cx: &mut Context<Self>) {
-        let Some(ticket_id) = self.selected else {
-            return;
-        };
-        let _ = self.db.update_ticket(
-            ticket_id,
-            &TicketPatch {
-                agent_role: Some(role),
-                ..Default::default()
-            },
-        );
-        self.reload_board();
-        cx.notify();
     }
 
     pub fn start_flow(&mut self, cx: &mut Context<Self>) {

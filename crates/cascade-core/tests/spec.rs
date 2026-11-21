@@ -27,15 +27,10 @@ fn generated_spec_is_persisted_and_bumps_the_signature() {
         .create_project("Demo", &repo.display().to_string(), Some("SPEC"), true, "")
         .unwrap();
     let ticket = db
-        .create_ticket(
-            Some(project.id),
-            "Spec me",
-            "intent",
-            Role::Spec,
-            Status::Backlog,
-            "",
-        )
+        .create_ticket(Some(project.id), "Spec me", "intent", Status::Backlog, "")
         .unwrap();
+    // Backlog (like Spec) implies the Spec agent, with no manual choice.
+    assert_eq!(ticket.agent_role, Role::Spec);
 
     let before = db.signature(Some(project.id)).unwrap();
     let orchestrator = Orchestrator::new(db.clone());

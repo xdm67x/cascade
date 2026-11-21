@@ -57,8 +57,9 @@ automatically) and four linked tickets are created so you can try the flow immed
    project. The same menu can **delete the active project**: its tickets, dependencies and
    logs are removed from the database, and optionally its worktrees (the git repository is
    never modified and the `cascade/*` branches are kept, so no ticket work is lost).
-1. **+ New ticket** — title, raw intent, target agent (`Spec`, `Architect`, `Coder`, `Reviewer`).
-   The ticket code uses the project prefix (`API-1`, `WEB-2`…).
+1. **+ New ticket** — title, raw intent, target column. The agent type is derived from the
+   column (Spec → Spec agent, Ready → Architect, Running → Coder, Review → Reviewer), so
+   there is no agent picker. The ticket code uses the project prefix (`API-1`, `WEB-2`…).
 2. Open the card → **✨ Generate Spec (Agent)**: the agent inspects the repository and writes
    Technical context / Implementation plan / Target files / Acceptance criteria.
 3. Edit the spec, pick **dependencies** from the same project (cycles and cross-project links
@@ -92,8 +93,11 @@ approved (it no longer skips the review).
 Stacked PRs are out of scope: the PR base is always the project's default branch, even when a
 child branch was created from its parent's branch.
 
-Drag & drop between columns updates the status in the database (the *Running* column is driven
-by the flow engine).
+Drag & drop between columns updates the status in the database — and the agent role with it, in
+the same `UPDATE`: dragging a ticket to *Ready* makes it executable by the Architect, to *Review*
+by the Reviewer (the *Running* column is driven by the flow engine). Running a ticket manually
+from its card uses the agent of the column it sits in: *Spec* runs the Spec agent, *Review* the
+Reviewer (the dedicated **✨ Generate Spec** button remains the spec path).
 
 ### DAG view (native)
 

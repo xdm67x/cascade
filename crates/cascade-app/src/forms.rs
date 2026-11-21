@@ -7,7 +7,7 @@ use gpui_kit::*;
 
 use cascade_core::config::{AppConfig, Provider};
 use cascade_core::i18n::{status_label as translated_status, t, Language};
-use cascade_core::models::{Role, Status};
+use cascade_core::models::Status;
 use cascade_core::theme as th;
 
 use crate::app::{Cascade, ToastKind};
@@ -16,7 +16,6 @@ use crate::widgets::*;
 pub struct NewTicketForm {
     pub title: Entity<InputState>,
     pub intent: Entity<TextareaState>,
-    pub role: Role,
     pub status: Status,
     pub auto_spec: bool,
 }
@@ -48,7 +47,6 @@ impl NewTicketForm {
         NewTicketForm {
             title: cx.new(|cx| InputState::new(window, cx)),
             intent: cx.new(|cx| TextareaState::new(window, cx)),
-            role: Role::Coder,
             status: Status::Backlog,
             auto_spec: false,
         }
@@ -129,38 +127,12 @@ impl Cascade {
 
     pub fn new_ticket_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let language = self.language();
-        let role = self.new_ticket.role;
         let status = self.new_ticket.status;
         let auto_spec = self.new_ticket.auto_spec;
         let title_input = self.new_ticket.title.clone();
         let intent_input = self.new_ticket.intent.clone();
 
-        let view = cx.entity().downgrade();
-        let role_button = select_field(
-            "new-ticket-role",
-            &self.tr("ticket.role_label"),
-            role.label(),
-            cx,
-        )
-        .w_full()
-        .dropdown_menu(move |menu, _, _cx| {
-            let mut menu = menu.min_w(px(220.0));
-            for option in Role::ALL {
-                let view = view.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(option.label())
-                        .checked(option == role)
-                        .on_click(move |_, _window, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.new_ticket.role = option;
-                                cx.notify();
-                            });
-                        }),
-                );
-            }
-            menu
-        });
-
+        // No agent picker: the column (status) decides which agent runs.
         let status_button = select_field(
             "new-ticket-status",
             &self.tr("ticket.column_label"),
@@ -205,13 +177,7 @@ impl Cascade {
             .child(Input::new(&title_input).h(px(36.0)))
             .child(section_label(self.tr("ticket.intent_label")))
             .child(Textarea::new(&intent_input).h(px(92.0)))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.0))
-                    .child(div().flex_1().child(role_button))
-                    .child(div().flex_1().child(status_button)),
-            )
+            .child(status_button)
             .child(
                 div()
                     .flex()
@@ -262,7 +228,6 @@ impl Cascade {
             Some(project_id),
             &title,
             &intent,
-            self.new_ticket.role,
             self.new_ticket.status,
             "",
         ) {

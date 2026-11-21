@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use cascade_core::config::{AppConfig, AppPaths, ConfigManager};
 use cascade_core::db::Database;
 use cascade_core::i18n::Language;
-use cascade_core::models::{LogLevel, Role, Status};
+use cascade_core::models::{LogLevel, Status};
 use cascade_core::orchestrator::Orchestrator;
 use cascade_core::worktrees;
 
@@ -45,10 +45,10 @@ fn delete_project_cascades_tickets_and_repoints_active() {
         .unwrap();
 
     let first = db
-        .create_ticket(Some(alpha.id), "First", "", Role::Coder, Status::Ready, "")
+        .create_ticket(Some(alpha.id), "First", "", Status::Ready, "")
         .unwrap();
     let second = db
-        .create_ticket(Some(alpha.id), "Second", "", Role::Coder, Status::Ready, "")
+        .create_ticket(Some(alpha.id), "Second", "", Status::Ready, "")
         .unwrap();
     assert!(db.set_dependencies(second.id, &[first.id]).unwrap().0);
     db.add_log(first.id, LogLevel::Info, "hello", "").unwrap();
@@ -186,7 +186,6 @@ fn flow_project_id_tracks_the_flow() {
             Some(project.id),
             "Do something",
             "intent",
-            Role::Coder,
             Status::Ready,
             "",
         )

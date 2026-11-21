@@ -199,6 +199,20 @@ impl Role {
             Role::Reviewer => "check-check",
         }
     }
+
+    /// Type d'agent déterminé par la colonne où se trouve le ticket.
+    ///
+    /// `Backlog` maps to the Spec agent (the first one to work on a raw ticket)
+    /// and `Done` to the Reviewer (the last one to run, with no functional
+    /// effect since that column is never launched).
+    pub fn for_status(status: Status) -> Role {
+        match status {
+            Status::Backlog | Status::Spec => Role::Spec,
+            Status::Ready => Role::Architect,
+            Status::Running => Role::Coder,
+            Status::Review | Status::Done => Role::Reviewer,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -381,3 +395,29 @@ impl Stats {
 
 /// Edge convention: `ticket_id` is blocked by `depends_on_id`.
 pub type Edge = (i64, i64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_is_derived_from_the_status() {
+        let expected = [
+            (Status::Backlog, Role::Spec),
+            (Status::Spec, Role::Spec),
+            (Status::Ready, Role::Architect),
+            (Status::Running, Role::Coder),
+            (Status::Review, Role::Reviewer),
+            (Status::Done, Role::Reviewer),
+        ];
+        assert_eq!(expected.len(), Status::ALL.len(), "every status is covered");
+        for (status, role) in expected {
+            assert_eq!(
+                Role::for_status(status),
+                role,
+                "unexpected role for {}",
+                status.as_str()
+            );
+        }
+    }
+}
