@@ -145,6 +145,58 @@ mod tests {
     }
 
     #[test]
+    fn every_phase_has_a_label() {
+        for role in crate::models::Role::ALL {
+            for language in Language::all() {
+                let key = role.phase_label_key();
+                let label = t(language, key, &[]);
+                assert_ne!(
+                    label,
+                    key,
+                    "missing {} translation for {}",
+                    language.code(),
+                    key
+                );
+                assert!(!label.trim().is_empty(), "empty label for {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn harness_messages_keep_their_placeholders() {
+        /// Every `{name}` token of a template, in one set.
+        fn placeholders(template: &str) -> BTreeSet<&str> {
+            let mut out = BTreeSet::new();
+            let mut rest = template;
+            while let Some(start) = rest.find('{') {
+                let Some(len) = rest[start..].find('}') else {
+                    break;
+                };
+                out.insert(&rest[start + 1..start + len]);
+                rest = &rest[start + len + 1..];
+            }
+            out
+        }
+
+        let expected: [(&str, &[&str]); 2] = [
+            ("harness.running_model", &["harness", "model", "program"]),
+            ("harness.model_required", &["phase", "model"]),
+        ];
+        for language in Language::all() {
+            for (key, wanted) in expected {
+                let template = lookup(language, key)
+                    .unwrap_or_else(|| panic!("missing {} key {key}", language.code()));
+                assert_eq!(
+                    placeholders(template),
+                    wanted.iter().copied().collect::<BTreeSet<_>>(),
+                    "{} placeholders drifted in {key}",
+                    language.code()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn interpolates_named_placeholders() {
         let text = t(Language::Fr, "flow.cycle", &[("path", "1 → 2 → 1")]);
         assert!(text.contains("1 → 2 → 1"));
