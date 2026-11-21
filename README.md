@@ -223,14 +223,9 @@ multi-project isolation (codes, stats, cross-project dependencies refused, legac
 worktree cleanup, flow tracking), per-ticket worktree creation/reuse, translations (catalog
 parity, interpolation, status labels), agent tools sandboxing, the planner (JSON plan parsing,
 forward dependencies refused, dry-run split and dependency links persisted as backlog tickets),
-<<<<<<< HEAD
 the per-phase model menu of the Settings dialog (harness order, cross-phase reuse,
-deduplication, no self-suggestion), harness command construction and shell quoting, dry-run
-agents, the pull request lifecycle
-=======
-harness command construction (per-phase `--model` propagation and `{model}` quoting) and
-shell quoting, dry-run agents, the pull request lifecycle
->>>>>>> origin/main
+deduplication, no self-suggestion), harness command construction (per-phase `--model`
+propagation and `{model}` quoting) and shell quoting, dry-run agents, the pull request lifecycle
 (local merge, conflict abort, truncated review diff, verdict parsing) and end-to-end dry-run
 flows asserting that tickets reach `Done` in their own worktrees with a reviewed and merged
 (simulated) PR, plus the paused-review path finished by `merge_ticket_pr`.
