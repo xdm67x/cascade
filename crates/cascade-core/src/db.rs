@@ -151,6 +151,15 @@ CREATE TABLE IF NOT EXISTS run_logs (
 );
 CREATE INDEX IF NOT EXISTS ix_run_logs_created_at ON run_logs (created_at);
 CREATE INDEX IF NOT EXISTS ix_run_logs_ticket_id ON run_logs (ticket_id);
+-- Monotone ticket numbering per project key. Deliberately *not* tied to
+-- `projects` by a foreign key: the sequence must outlive `delete_project`,
+-- otherwise a project recreated with the same key would reissue codes whose
+-- `cascade/<code>` branches still exist in git.
+CREATE TABLE IF NOT EXISTS ticket_sequences (
+    project_key VARCHAR(12) NOT NULL,
+    last_number INTEGER NOT NULL,
+    PRIMARY KEY (project_key)
+);
 "#;
 
 pub struct Database {
@@ -665,25 +674,17 @@ impl Database {
         })
     }
 
+    /// Allocate the next code of the project.
+    ///
+    /// The number comes from the persisted `ticket_sequences` counter, never
+    /// from a row count: a deleted code is retired for good, even when every
+    /// ticket of the project is gone.
     fn next_code(&self, conn: &Connection, project: &Project) -> Result<String> {
-        let mut existing: BTreeSet<String> = BTreeSet::new();
-        {
-            let mut statement = conn.prepare("SELECT code FROM tickets")?;
-            let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
-            for row in rows {
-                existing.insert(row?);
-            }
-        }
-        let used: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM tickets WHERE project_id = ?1",
-            params![project.id],
-            |row| row.get(0),
-        )?;
-        let mut index = used + 1;
-        while existing.contains(&format!("{}-{}", project.key, index)) {
-            index += 1;
-        }
-        Ok(format!("{}-{}", project.key, index))
+        Ok(format!(
+            "{}-{}",
+            project.key,
+            next_ticket_number(conn, &project.key)?
+        ))
     }
 
     pub fn create_ticket(
@@ -848,7 +849,65 @@ impl Database {
         self.get_ticket(ticket_id)
     }
 
+    /// Read a ticket row without hydrating its dependency graph.
+    ///
+    /// `get_ticket` reports a ticket whose `project_id` is `NULL` as missing;
+    /// deletion must still see — and remove — such a legacy orphan, so it
+    /// reads the row directly. It also avoids three graph queries for a row
+    /// that is about to disappear.
+    fn ticket_row(&self, ticket_id: i64) -> Result<Option<Ticket>> {
+        self.with_conn(|conn| {
+            let ticket = conn
+                .query_row(
+                    "SELECT * FROM tickets WHERE id = ?1",
+                    params![ticket_id],
+                    ticket_from_row,
+                )
+                .optional()?;
+            Ok(ticket)
+        })
+    }
+
+    /// Delete a ticket, its worktree, its dependencies and its logs.
+    ///
+    /// The checkout is removed *before* any row is touched: when git refuses,
+    /// the call returns [`DbError`] and the database is left exactly as it
+    /// was, so the caller can retry. The `cascade/<code>` branch is never
+    /// deleted, so the ticket work stays in git.
+    ///
+    /// A ticket whose project cannot be resolved (legacy row with a `NULL`
+    /// `project_id`, or a project already deleted) is removed from the
+    /// database only — there is no worktree metadata to reconcile. An unknown
+    /// id is a no-op, which keeps repeated deletions harmless.
     pub fn delete_ticket(&self, ticket_id: i64) -> Result<()> {
+        let Some(ticket) = self.ticket_row(ticket_id)? else {
+            return Ok(());
+        };
+        let language = self.language();
+        if let Some(project) = ticket
+            .project_id
+            .and_then(|id| self.get_project(id).ok().flatten())
+        {
+            // Deliberately outside `with_conn`: a `git worktree remove` may
+            // take seconds and must never freeze the board poller. The worktree
+            // lock taken by `remove_ticket_worktree` serialises it against a
+            // concurrent `ensure_worktree` on the same repository.
+            worktrees::remove_ticket_worktree(
+                &project,
+                &self.paths,
+                &ticket.code,
+                &ticket.worktree_path,
+                language,
+            )
+            .map_err(|error| {
+                DbError::message(t(
+                    language,
+                    "error.ticket_delete_worktree",
+                    &[("code", &ticket.code), ("error", &error.0)],
+                ))
+            })?;
+            worktrees::prune_worktree_base(&project, &self.paths);
+        }
         self.with_conn(|conn| {
             conn.execute(
                 "DELETE FROM dependencies WHERE ticket_id = ?1 OR depends_on_id = ?1",
@@ -1218,6 +1277,69 @@ impl Database {
     }
 }
 
+/// Allocate the next number of `key`, persisting the counter.
+///
+/// The number is `max(persisted counter, highest code in use) + 1`, then
+/// bumped past any code that still exists (a hand-imported or gapped
+/// database). It is monotone: deleting the last ticket never rewinds it, and
+/// the counter is keyed by project *key* rather than project id, so deleting
+/// and recreating a project keeps counting from where it stopped — the
+/// `cascade/<code>` branches of the earlier life still exist in git.
+///
+/// A number burned by a transaction that fails after this call is acceptable:
+/// gaps are allowed, reuse is not.
+fn next_ticket_number(conn: &Connection, key: &str) -> Result<i64> {
+    let stored: Option<i64> = conn
+        .query_row(
+            "SELECT last_number FROM ticket_sequences WHERE project_key = ?1",
+            params![key],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    // Project keys only ever contain ASCII alphanumerics (`next_project_key`
+    // filters everything else), so the `LIKE` pattern carries no wildcard.
+    let prefix = format!("{key}-");
+    let mut highest: i64 = 0;
+    {
+        let mut statement = conn.prepare("SELECT code FROM tickets WHERE code LIKE ?1")?;
+        let rows =
+            statement.query_map(params![format!("{prefix}%")], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let code = row?;
+            let Some(suffix) = code.strip_prefix(prefix.as_str()) else {
+                continue;
+            };
+            // Non-numeric suffixes (`API-hotfix`) are not part of the sequence.
+            if let Ok(number) = suffix.parse::<i64>() {
+                highest = highest.max(number);
+            }
+        }
+    }
+
+    let mut next = stored.unwrap_or(0).max(highest) + 1;
+    // Guard against a database where the counter was lost or never written
+    // while the code is still in use: never hand out a live code.
+    loop {
+        let taken: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tickets WHERE code = ?1)",
+            params![format!("{key}-{next}")],
+            |row| row.get(0),
+        )?;
+        if taken == 0 {
+            break;
+        }
+        next += 1;
+    }
+
+    conn.execute(
+        "INSERT INTO ticket_sequences (project_key, last_number) VALUES (?1, ?2)
+         ON CONFLICT(project_key) DO UPDATE SET last_number = excluded.last_number",
+        params![key, next],
+    )?;
+    Ok(next)
+}
+
 fn project_from_row(row: &rusqlite::Row) -> rusqlite::Result<Project> {
     Ok(Project {
         id: row.get(0)?,
@@ -1554,6 +1676,289 @@ mod tests {
         assert_eq!(migrated.pr_state, PrState::Open);
         assert_eq!(migrated.review_verdict, ReviewVerdict::ChangesRequested);
         assert_eq!(migrated.base_branch, "main");
+
+        // The replayed schema creates `ticket_sequences` on the existing file,
+        // and the counter seeds itself from the codes already there: the
+        // legacy `OLD-1` is never handed out again.
+        let sequences: i64 = db
+            .with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ticket_sequences'",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(sequences, 1, "the migration creates the sequence table");
+        let next = db
+            .create_ticket(Some(1), "After migration", "", Status::Backlog, "")
+            .unwrap();
+        assert_eq!(next.code, "OLD-2");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A throwaway project rooted in its own temp folder.
+    fn project_in(db: &Arc<Database>, key: &str, init_git: bool) -> (std::path::PathBuf, Project) {
+        let dir = std::env::temp_dir().join(format!(
+            "cascade-{}-{}",
+            key.to_lowercase(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project = db
+            .create_project(key, &dir.display().to_string(), Some(key), init_git, "")
+            .unwrap();
+        (dir, project)
+    }
+
+    fn create_backlog(db: &Arc<Database>, project: &Project, title: &str) -> Ticket {
+        db.create_ticket(Some(project.id), title, "", Status::Backlog, "")
+            .unwrap()
+    }
+
+    #[test]
+    fn sequence_never_reissues_a_deleted_code() {
+        let db = database();
+        let (dir, project) = project_in(&db, "API", false);
+        let first = create_backlog(&db, &project, "First");
+        let second = create_backlog(&db, &project, "Second");
+        let third = create_backlog(&db, &project, "Third");
+        assert_eq!(first.code, "API-1");
+        assert_eq!(second.code, "API-2");
+        assert_eq!(third.code, "API-3");
+
+        // Deleting the newest ticket must not rewind the counter.
+        db.delete_ticket(third.id).unwrap();
+        let fourth = create_backlog(&db, &project, "Fourth");
+        assert_eq!(fourth.code, "API-4", "a deleted code is retired for good");
+
+        // …nor does deleting a hole in the middle.
+        db.delete_ticket(second.id).unwrap();
+        let fifth = create_backlog(&db, &project, "Fifth");
+        assert_eq!(fifth.code, "API-5");
+
+        // Even with an empty board the sequence keeps counting.
+        for ticket in [&first, &fourth, &fifth] {
+            db.delete_ticket(ticket.id).unwrap();
+        }
+        assert!(db.list_tickets(Some(project.id)).unwrap().is_empty());
+        let sixth = create_backlog(&db, &project, "Sixth");
+        assert_eq!(sixth.code, "API-6");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sequence_is_seeded_from_existing_codes() {
+        let db = database();
+        let (dir, project) = project_in(&db, "API", false);
+        // A database written before `ticket_sequences` existed: codes only.
+        db.with_conn(|conn| {
+            let now = format_timestamp(now());
+            for number in 1..=7_i64 {
+                conn.execute(
+                    "INSERT INTO tickets (project_id, code, title, intent, spec, status, agent_role,
+                        summary, worktree_path, worktree_branch, changed_files, position, created_at, updated_at)
+                     VALUES (?1, ?2, 'Legacy', '', '', 'backlog', 'architect', '', '', '', '[]', ?3, ?4, ?4)",
+                    params![project.id, format!("API-{number}"), (number as f64) * 1000.0, now],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let stored: i64 = db
+            .with_conn(|conn| {
+                Ok(
+                    conn.query_row("SELECT COUNT(*) FROM ticket_sequences", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        assert_eq!(stored, 0, "a legacy database has no sequence row");
+
+        let eighth = create_backlog(&db, &project, "Eighth");
+        assert_eq!(eighth.code, "API-8");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sequence_is_independent_per_project() {
+        let db = database();
+        let (dir_a, project_a) = project_in(&db, "A", false);
+        let (dir_b, project_b) = project_in(&db, "B", false);
+
+        let a1 = create_backlog(&db, &project_a, "A first");
+        let b1 = create_backlog(&db, &project_b, "B first");
+        let a2 = create_backlog(&db, &project_a, "A second");
+        let b2 = create_backlog(&db, &project_b, "B second");
+
+        assert_eq!(
+            [
+                a1.code.as_str(),
+                b1.code.as_str(),
+                a2.code.as_str(),
+                b2.code.as_str()
+            ],
+            ["A-1", "B-1", "A-2", "B-2"]
+        );
+
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn delete_ticket_without_worktree_keeps_working() {
+        let db = database();
+        let (dir, project) = project_in(&db, "PLAIN", false);
+        let ticket = create_backlog(&db, &project, "Never executed");
+        assert!(ticket.worktree_path.is_empty());
+
+        db.delete_ticket(ticket.id)
+            .expect("a ticket with no worktree is always deletable");
+        assert!(db.get_ticket(ticket.id).unwrap().is_none());
+        assert!(!db
+            .list_tickets(Some(project.id))
+            .unwrap()
+            .iter()
+            .any(|kept| kept.id == ticket.id));
+        // Deleting twice is a no-op, not an error.
+        db.delete_ticket(ticket.id).unwrap();
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sequence_survives_project_deletion() {
+        let db = database();
+        let (dir, project) = project_in(&db, "API", false);
+        let first = create_backlog(&db, &project, "First");
+        let second = create_backlog(&db, &project, "Second");
+        assert_eq!(
+            (first.code.as_str(), second.code.as_str()),
+            ("API-1", "API-2")
+        );
+
+        db.delete_project(project.id, false).unwrap();
+        assert!(db.list_tickets(None).unwrap().is_empty());
+
+        // Same key, same folder: the sequence must keep counting, because the
+        // `cascade/api-1` and `cascade/api-2` branches still exist in git.
+        let reborn = db
+            .create_project("API", &dir.display().to_string(), Some("API"), false, "")
+            .unwrap();
+        assert_eq!(reborn.key, "API");
+        let third = create_backlog(&db, &reborn, "Third");
+        assert_eq!(
+            third.code, "API-3",
+            "a recreated project must not reissue a retired code"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn delete_ticket_removes_its_worktree_and_keeps_the_branch() {
+        let db = database();
+        let (dir, project) = project_in(&db, "API", true);
+        let parent = create_backlog(&db, &project, "Parent");
+        let child = create_backlog(&db, &project, "Child");
+        assert!(db.set_dependencies(child.id, &[parent.id]).unwrap().0);
+        let info =
+            worktrees::ensure_worktree(&project, db.paths(), &child.code, None, Language::En)
+                .expect("create the ticket worktree");
+        assert!(info.path.join(".git").is_file());
+        assert_eq!(worktrees::list_worktrees(&project).len(), 1);
+
+        db.delete_ticket(child.id).unwrap();
+
+        assert!(!info.path.exists(), "the checkout folder is gone");
+        assert!(
+            worktrees::list_worktrees(&project).is_empty(),
+            "git no longer registers the checkout"
+        );
+        assert!(
+            worktrees::branch_exists(
+                Path::new(&project.path),
+                &worktrees::branch_for(&child.code)
+            ),
+            "the cascade/<code> branch survives the deletion"
+        );
+        assert!(
+            !worktrees::worktree_base(&project, db.paths()).exists(),
+            "the emptied worktree base is pruned"
+        );
+        assert!(db.get_ticket(child.id).unwrap().is_none());
+        assert!(db.logs(child.id, 0, 10).unwrap().is_empty());
+        assert!(
+            db.list_tickets(Some(project.id))
+                .unwrap()
+                .iter()
+                .all(|ticket| ticket.id != child.id),
+            "the ticket row is gone"
+        );
+        let kept = db
+            .get_ticket(parent.id)
+            .unwrap()
+            .expect("the parent ticket is untouched");
+        assert!(
+            kept.children.is_empty(),
+            "the dependency edge pointing at the deleted ticket is gone"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failed_worktree_removal_keeps_the_ticket_and_its_rows() {
+        let db = database();
+        let (dir, project) = project_in(&db, "API", true);
+        let parent = create_backlog(&db, &project, "Parent");
+        let child = create_backlog(&db, &project, "Child");
+        assert!(db.set_dependencies(child.id, &[parent.id]).unwrap().0);
+        let info =
+            worktrees::ensure_worktree(&project, db.paths(), &child.code, None, Language::En)
+                .expect("create the ticket worktree");
+        let target = info.path.display().to_string();
+        // Git refuses to remove a locked worktree, even with `--force`: this is
+        // the realistic failure of a concurrent run holding the checkout.
+        let (status, output) = worktrees::git(
+            &["worktree", "lock", target.as_str()],
+            Path::new(&project.path),
+        );
+        assert_eq!(status, 0, "lock the worktree: {output}");
+
+        let error = db
+            .delete_ticket(child.id)
+            .expect_err("a git refusal must surface, not be swallowed");
+        let message = error.to_string();
+        assert!(
+            message.contains(&child.code),
+            "the message names the ticket: {message}"
+        );
+        assert!(
+            message.contains("worktree"),
+            "the message explains the worktree: {message}"
+        );
+
+        // The whole deletion is rolled back: rows and checkout are untouched.
+        let kept = db
+            .get_ticket(child.id)
+            .unwrap()
+            .expect("the ticket must survive a refused deletion");
+        assert_eq!(kept.parents.len(), 1, "its dependency edge is intact");
+        assert!(
+            !db.logs(child.id, 0, 10).unwrap().is_empty(),
+            "its logs are intact"
+        );
+        assert!(info.path.exists(), "the checkout was not removed");
+        assert!(db
+            .list_tickets(Some(project.id))
+            .unwrap()
+            .iter()
+            .any(|t| t.id == child.id));
 
         let _ = std::fs::remove_dir_all(dir);
     }

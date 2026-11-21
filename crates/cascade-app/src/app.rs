@@ -505,7 +505,12 @@ impl Cascade {
             .ticket(ticket_id)
             .map(|ticket| ticket.code.clone())
             .unwrap_or_else(|| t(language, "state.ticket", &[]));
-        let _ = self.db.delete_ticket(ticket_id);
+        // Deletion is fallible: the worktree is removed before any row is
+        // touched, so a git failure leaves the ticket intact and retryable.
+        if let Err(error) = self.db.delete_ticket(ticket_id) {
+            self.toast(error.to_string(), ToastKind::Negative, cx);
+            return;
+        }
         if self.selected == Some(ticket_id) {
             self.selected = None;
             self.drawer_form_ticket = None;
