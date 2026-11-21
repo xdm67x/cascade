@@ -12,5 +12,3 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 rusqlite = { workspace = true }
 uuid = { workspace = true }
-ureq = { workspace = true }
-dagre = { workspace = true }

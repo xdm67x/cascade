@@ -245,6 +245,14 @@ impl Database {
                     conn.execute_batch(&format!("ALTER TABLE tickets ADD COLUMN {name} {ddl}"))?;
                 }
             }
+            // Board migration: the `spec` column is gone and `ready` was renamed
+            // to `architecture`; the derived roles follow.
+            conn.execute_batch(
+                "UPDATE tickets SET status = 'architecture', agent_role = 'architect'
+                   WHERE status IN ('ready', 'spec');
+                 UPDATE tickets SET agent_role = 'implementer' WHERE agent_role = 'coder';
+                 UPDATE tickets SET agent_role = 'architect' WHERE agent_role = 'spec';",
+            )?;
             Ok(())
         })
     }
@@ -254,7 +262,7 @@ impl Database {
         let language = self.language();
         let message = t(language, "log.stale_running", &[]);
         // Bypassing `set_status` must not leave the stale derived role behind.
-        let role = Role::for_status(Status::Ready).as_str();
+        let role = Role::for_status(Status::Architecture).as_str();
         let changed = self.with_conn(|conn| {
             let now = format_timestamp(now());
             let ids: Vec<i64> = {
@@ -264,7 +272,7 @@ impl Database {
             };
             for id in &ids {
                 conn.execute(
-                    "UPDATE tickets SET status = 'ready', agent_role = ?1, updated_at = ?2 WHERE id = ?3",
+                    "UPDATE tickets SET status = 'architecture', agent_role = ?1, updated_at = ?2 WHERE id = ?3",
                     params![role, now, id],
                 )?;
                 conn.execute(
@@ -1202,14 +1210,14 @@ impl Database {
             Some(project.id),
             &t(language, "demo.cache_title", &[]),
             &t(language, "demo.cache_intent", &[]),
-            Status::Ready,
+            Status::Architecture,
             "",
         )?;
         let tests = self.create_ticket(
             Some(project.id),
             &t(language, "demo.tests_title", &[]),
             &t(language, "demo.tests_intent", &[]),
-            Status::Ready,
+            Status::Architecture,
             "",
         )?;
         let docs = self.create_ticket(
@@ -1223,7 +1231,7 @@ impl Database {
             Some(project.id),
             &t(language, "demo.metrics_title", &[]),
             &t(language, "demo.metrics_intent", &[]),
-            Status::Ready,
+            Status::Architecture,
             "",
         )?;
         let _ = self.set_dependencies(tests.id, &[cache.id]);
@@ -1336,7 +1344,7 @@ mod tests {
             .create_ticket(Some(project.id), "First", "intent", Status::Backlog, "")
             .unwrap();
         let second = db
-            .create_ticket(Some(project.id), "Second", "", Status::Ready, "")
+            .create_ticket(Some(project.id), "Second", "", Status::Architecture, "")
             .unwrap();
         assert_eq!(first.code, "API-1");
         assert_eq!(second.code, "API-2");
@@ -1405,12 +1413,12 @@ mod tests {
             .create_project("P", &dir.display().to_string(), Some("P"), true, "")
             .unwrap();
         let ticket = db
-            .create_ticket(Some(project.id), "T", "", Status::Ready, "")
+            .create_ticket(Some(project.id), "T", "", Status::Architecture, "")
             .unwrap();
         db.set_status(ticket.id, Status::Running).unwrap();
         assert_eq!(db.reset_stale_running().unwrap(), 1);
         let stale = db.get_ticket(ticket.id).unwrap().unwrap();
-        assert_eq!(stale.status, Status::Ready);
+        assert_eq!(stale.status, Status::Architecture);
         // The derived role follows the column it was reset to.
         assert_eq!(stale.agent_role, Role::Architect);
         let _ = std::fs::remove_dir_all(dir);
@@ -1424,13 +1432,13 @@ mod tests {
             .create_project("P", &dir.display().to_string(), Some("P"), true, "")
             .unwrap();
         let ready = db
-            .create_ticket(Some(project.id), "Ready", "", Status::Ready, "")
+            .create_ticket(Some(project.id), "Ready", "", Status::Architecture, "")
             .unwrap();
         let backlog = db
             .create_ticket(Some(project.id), "Backlog", "", Status::Backlog, "")
             .unwrap();
         assert_eq!(ready.agent_role, Role::Architect);
-        assert_eq!(backlog.agent_role, Role::Spec);
+        assert_eq!(backlog.agent_role, Role::Architect);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1442,13 +1450,13 @@ mod tests {
             .create_project("P", &dir.display().to_string(), Some("P"), true, "")
             .unwrap();
         let ticket = db
-            .create_ticket(Some(project.id), "T", "", Status::Ready, "")
+            .create_ticket(Some(project.id), "T", "", Status::Architecture, "")
             .unwrap();
         assert_eq!(ticket.agent_role, Role::Architect);
         let chain = [
-            (Status::Spec, Role::Spec),
+            (Status::Architecture, Role::Architect),
             (Status::Review, Role::Reviewer),
-            (Status::Running, Role::Coder),
+            (Status::Running, Role::Implementer),
         ];
         for (status, role) in chain {
             let moved = db.set_status(ticket.id, status).unwrap().unwrap();
@@ -1482,10 +1490,14 @@ mod tests {
         }
         assert!(tickets
             .iter()
-            .any(|ticket| ticket.status == Status::Ready && ticket.agent_role == Role::Architect));
-        assert!(tickets
-            .iter()
-            .any(|ticket| ticket.status == Status::Backlog && ticket.agent_role == Role::Spec));
+            .any(|ticket| ticket.status == Status::Architecture
+                && ticket.agent_role == Role::Architect));
+        assert!(
+            tickets
+                .iter()
+                .any(|ticket| ticket.status == Status::Backlog
+                    && ticket.agent_role == Role::Architect)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

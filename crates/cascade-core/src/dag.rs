@@ -5,11 +5,9 @@
 //! UI. Convention: an edge `ticket -> depends_on` means *ticket is blocked by
 //! `depends_on`*, i.e. the parent must reach `done` first.
 //!
-//! `layout` delegates the placement to [dagre](https://crates.io/crates/dagre),
-//! the pure-Rust port of dagre.js — the Sugiyama pipeline mermaid and d2 use
-//! (network-simplex ranking, barycentre crossing minimisation, Brandes-Köpf
-//! coordinates, edge routing through waypoints). We only convert the result to
-//! plain coordinates so the GPUI canvas can paint it without a web view.
+//! The graph *view* was removed: only the scheduling helpers (cycle detection,
+//! topological order, ready/blocked sets) are kept, and they are used to run
+//! the flow and to validate dependencies.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -221,7 +219,7 @@ pub fn ready_ticket_ids<T: TicketLike>(tickets: &[T], edges: &[Edge]) -> Vec<i64
     let by_id: HashMap<i64, &T> = tickets.iter().map(|ticket| (ticket.id(), ticket)).collect();
     tickets
         .iter()
-        .filter(|ticket| ticket.status() == Status::Ready)
+        .filter(|ticket| ticket.status() == Status::Architecture)
         .filter(|ticket| {
             parents
                 .get(&ticket.id())
@@ -307,204 +305,6 @@ pub fn critical_path<T: TicketLike>(tickets: &[T], edges: &[Edge]) -> Vec<i64> {
     path
 }
 
-// --------------------------------------------------------------------------- //
-// Native layout for the DAG canvas
-// --------------------------------------------------------------------------- //
-
-/// One node of the laid-out graph, in graph coordinates (pixels, unscaled).
-#[derive(Clone, Debug, PartialEq)]
-pub struct GraphNode {
-    pub id: i64,
-    /// Top-left corner, not the centre dagre hands back.
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-    /// Column index of the node (execution depth).
-    pub rank: usize,
-}
-
-/// One edge of the laid-out graph, with the route dagre computed for it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct GraphEdge {
-    pub parent: i64,
-    pub child: i64,
-    /// Waypoints from the parent's border to the child's border.
-    pub points: Vec<(f32, f32)>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GraphLayout {
-    pub nodes: Vec<GraphNode>,
-    pub edges: Vec<GraphEdge>,
-    pub width: f32,
-    pub height: f32,
-}
-
-pub const NODE_WIDTH: f32 = 204.0;
-pub const NODE_HEIGHT: f32 = 46.0;
-/// Horizontal gap between two dependency levels.
-pub const RANK_GAP: f32 = 66.0;
-/// Vertical gap between two nodes of the same level.
-pub const NODE_GAP: f32 = 24.0;
-pub const GRAPH_MARGIN: f32 = 22.0;
-
-/// Left-to-right layered layout of the DAG, via dagre.
-///
-/// Edges are registered parent → child so dagre ranks ancestors first, and the
-/// waypoints it returns already run from the parent's right border to the
-/// child's left border. Cycles are handled by dagre's own acyclic pass, so the
-/// canvas always gets coordinates even when the data is invalid.
-pub fn layout(ids: &[i64], edges: &[Edge]) -> GraphLayout {
-    if ids.is_empty() {
-        return GraphLayout::default();
-    }
-    let known: BTreeSet<i64> = ids.iter().copied().collect();
-
-    let mut graph = dagre::graph::Graph::with_options(dagre::graph::GraphOptions {
-        directed: true,
-        multigraph: false,
-        compound: false,
-    });
-    for id in ids {
-        graph.set_node(
-            id.to_string(),
-            Some(dagre::NodeLabel {
-                width: f64::from(NODE_WIDTH),
-                height: f64::from(NODE_HEIGHT),
-                ..Default::default()
-            }),
-        );
-    }
-
-    let mut pairs: Vec<(i64, i64)> = Vec::new();
-    for (child, parent) in edges {
-        if child == parent || !known.contains(child) || !known.contains(parent) {
-            continue;
-        }
-        if pairs.contains(&(*parent, *child)) {
-            continue;
-        }
-        pairs.push((*parent, *child));
-        graph.set_edge(
-            parent.to_string(),
-            child.to_string(),
-            Some(dagre::EdgeLabel::default()),
-            None,
-        );
-    }
-
-    dagre::layout(
-        &mut graph,
-        Some(dagre::LayoutOptions {
-            rankdir: dagre::RankDir::LR,
-            nodesep: f64::from(NODE_GAP),
-            ranksep: f64::from(RANK_GAP),
-            marginx: f64::from(GRAPH_MARGIN),
-            marginy: f64::from(GRAPH_MARGIN),
-            ..Default::default()
-        }),
-    );
-
-    let mut nodes: Vec<GraphNode> = graph
-        .nodes()
-        .iter()
-        .filter_map(|key| {
-            let id = key.parse::<i64>().ok()?;
-            let label = graph.node(key)?;
-            let (x, y) = (label.x?, label.y?);
-            Some(GraphNode {
-                id,
-                x: (x - label.width / 2.0) as f32,
-                y: (y - label.height / 2.0) as f32,
-                width: label.width as f32,
-                height: label.height as f32,
-                rank: label.rank.unwrap_or(0).max(0) as usize,
-            })
-        })
-        .collect();
-    nodes.sort_by(|left, right| left.rank.cmp(&right.rank).then(left.y.total_cmp(&right.y)));
-
-    let by_id: HashMap<i64, &GraphNode> = nodes.iter().map(|node| (node.id, node)).collect();
-    let mut routed: Vec<GraphEdge> = Vec::with_capacity(pairs.len());
-    for (parent, child) in pairs {
-        let Some(label) = graph.edge(&parent.to_string(), &child.to_string(), None) else {
-            continue;
-        };
-        let mut points: Vec<(f32, f32)> = label
-            .points
-            .iter()
-            .map(|point| (point.x as f32, point.y as f32))
-            .collect();
-        let (Some(parent_node), Some(child_node)) = (by_id.get(&parent), by_id.get(&child)) else {
-            continue;
-        };
-        snap_route(&mut points, parent_node, child_node);
-        routed.push(GraphEdge {
-            parent,
-            child,
-            points,
-        });
-    }
-
-    let (graph_width, graph_height) = graph
-        .graph_label::<dagre::GraphLabel>()
-        .map(|label| (label.width as f32, label.height as f32))
-        .unwrap_or_default();
-    let width = nodes
-        .iter()
-        .map(|node| node.x + node.width)
-        .fold(graph_width, f32::max);
-    let height = nodes
-        .iter()
-        .map(|node| node.y + node.height)
-        .fold(graph_height, f32::max);
-
-    GraphLayout {
-        nodes,
-        edges: routed,
-        width,
-        height,
-    }
-}
-
-/// Dock both ends of a route on the exact node border: dagre's first and last
-/// waypoints can sit a few pixels inside the box, which reads as a line
-/// piercing the card.
-fn snap_route(points: &mut [(f32, f32)], parent: &GraphNode, child: &GraphNode) {
-    if points.len() < 2 {
-        return;
-    }
-    let last = points.len() - 1;
-    let start = border_point(parent, points[1]);
-    let end = border_point(child, points[last - 1]);
-    points[0] = start;
-    points[last] = end;
-}
-
-/// Where the segment `centre -> toward` leaves the node's rectangle.
-fn border_point(node: &GraphNode, toward: (f32, f32)) -> (f32, f32) {
-    let center_x = node.x + node.width / 2.0;
-    let center_y = node.y + node.height / 2.0;
-    let dx = toward.0 - center_x;
-    let dy = toward.1 - center_y;
-    if dx.abs() < 0.01 && dy.abs() < 0.01 {
-        return (center_x + node.width / 2.0, center_y);
-    }
-    let tx = if dx.abs() > 0.01 {
-        (node.width / 2.0) / dx.abs()
-    } else {
-        f32::INFINITY
-    };
-    let ty = if dy.abs() > 0.01 {
-        (node.height / 2.0) / dy.abs()
-    } else {
-        f32::INFINITY
-    };
-    let scale = tx.min(ty).min(1.0);
-    (center_x + dx * scale, center_y + dy * scale)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,7 +354,11 @@ mod tests {
 
     #[test]
     fn ready_requires_done_parents() {
-        let mut data = tickets(&[Status::Ready, Status::Ready, Status::Ready]);
+        let mut data = tickets(&[
+            Status::Architecture,
+            Status::Architecture,
+            Status::Architecture,
+        ]);
         assert_eq!(ready_ticket_ids(&data, &[(2, 1), (3, 2)]), vec![1]);
         data[0].status = Status::Done;
         assert_eq!(ready_ticket_ids(&data, &[(2, 1), (3, 2)]), vec![2]);
@@ -562,7 +366,12 @@ mod tests {
 
     #[test]
     fn execution_waves_group_by_depth() {
-        let data = tickets(&[Status::Done, Status::Done, Status::Ready, Status::Ready]);
+        let data = tickets(&[
+            Status::Done,
+            Status::Done,
+            Status::Architecture,
+            Status::Architecture,
+        ]);
         assert_eq!(
             execution_waves(&data, &[(2, 1), (3, 2), (3, 1)]).unwrap(),
             vec![vec![1, 4], vec![2], vec![3]]
@@ -571,7 +380,12 @@ mod tests {
 
     #[test]
     fn critical_path_is_the_longest_chain() {
-        let data = tickets(&[Status::Done, Status::Done, Status::Ready, Status::Ready]);
+        let data = tickets(&[
+            Status::Done,
+            Status::Done,
+            Status::Architecture,
+            Status::Architecture,
+        ]);
         assert_eq!(
             critical_path(&data, &[(2, 1), (3, 2), (3, 1)]),
             vec![1, 2, 3]
@@ -580,79 +394,8 @@ mod tests {
 
     #[test]
     fn blocked_lists_pending_parents() {
-        let data = tickets(&[Status::Done, Status::Ready, Status::Ready]);
+        let data = tickets(&[Status::Done, Status::Architecture, Status::Architecture]);
         let blocked = blocked_ticket_ids(&data, &[(2, 1), (3, 2)]);
         assert_eq!(blocked.get(&3).map(Vec::as_slice), Some(&[2][..]));
-    }
-
-    #[test]
-    fn layout_ranks_every_edge_left_to_right() {
-        let ids = [1, 2, 3, 4];
-        let graph = layout(&ids, &[(2, 1), (3, 2), (3, 1), (4, 1)]);
-        let by_id: HashMap<i64, &GraphNode> =
-            graph.nodes.iter().map(|node| (node.id, node)).collect();
-        assert_eq!(graph.nodes.len(), 4);
-        for edge in &graph.edges {
-            assert!(
-                by_id[&edge.parent].rank < by_id[&edge.child].rank
-                    || by_id[&edge.parent].x < by_id[&edge.child].x,
-                "parents must sit left of their children"
-            );
-        }
-        assert!(graph.width > 0.0 && graph.height > 0.0);
-        assert_eq!(graph.edges.len(), 4);
-        assert!(graph.edges.iter().all(|edge| edge.points.len() >= 2));
-    }
-
-    #[test]
-    fn layout_nodes_never_overlap() {
-        let ids = [1, 2, 3, 4, 5, 6];
-        let graph = layout(&ids, &[(2, 1), (3, 1), (4, 2), (5, 2), (6, 3)]);
-        for (index, left) in graph.nodes.iter().enumerate() {
-            for right in graph.nodes.iter().skip(index + 1) {
-                let apart = left.x + left.width <= right.x
-                    || right.x + right.width <= left.x
-                    || left.y + left.height <= right.y
-                    || right.y + right.height <= left.y;
-                assert!(apart, "nodes {} and {} overlap", left.id, right.id);
-            }
-        }
-    }
-
-    #[test]
-    fn edges_start_and_end_on_node_borders() {
-        let ids = [1, 2, 3];
-        let graph = layout(&ids, &[(2, 1), (3, 2)]);
-        let by_id: HashMap<i64, &GraphNode> =
-            graph.nodes.iter().map(|node| (node.id, node)).collect();
-        let epsilon = 0.5;
-        for edge in &graph.edges {
-            let parent = by_id[&edge.parent];
-            let child = by_id[&edge.child];
-            let start = edge.points.first().copied().unwrap();
-            let end = edge.points.last().copied().unwrap();
-            assert!(
-                (start.0 - (parent.x + parent.width)).abs() < epsilon
-                    || (start.1 - parent.y).abs() < epsilon
-                    || (start.1 - (parent.y + parent.height)).abs() < epsilon,
-                "edge leaves the parent border: {start:?}"
-            );
-            assert!(
-                (end.0 - child.x).abs() < epsilon
-                    || (end.1 - child.y).abs() < epsilon
-                    || (end.1 - (child.y + child.height)).abs() < epsilon,
-                "edge stops on the child border: {end:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn layout_survives_a_cycle() {
-        let graph = layout(&[1, 2], &[(1, 2), (2, 1)]);
-        assert_eq!(graph.nodes.len(), 2);
-        assert!(graph
-            .nodes
-            .iter()
-            .all(|node| node.x.is_finite() && node.y.is_finite()));
     }
 }

@@ -7,23 +7,27 @@ use serde::{Deserialize, Serialize};
 // Vocabulary
 // --------------------------------------------------------------------------- //
 
+/// Columns of the board.
+///
+/// There is no separate specification column any more: the feature brief is
+/// decomposed by the orchestrator before the tickets exist, so a ticket
+/// enters the board with its specification already written. `Architecture` is
+/// the old `Ready` column, renamed to make the agent it triggers explicit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     #[default]
     Backlog,
-    Spec,
-    Ready,
+    Architecture,
     Running,
     Review,
     Done,
 }
 
 impl Status {
-    pub const ALL: [Status; 6] = [
+    pub const ALL: [Status; 5] = [
         Status::Backlog,
-        Status::Spec,
-        Status::Ready,
+        Status::Architecture,
         Status::Running,
         Status::Review,
         Status::Done,
@@ -32,26 +36,30 @@ impl Status {
     pub fn as_str(self) -> &'static str {
         match self {
             Status::Backlog => "backlog",
-            Status::Spec => "spec",
-            Status::Ready => "ready",
+            Status::Architecture => "architecture",
             Status::Running => "running",
             Status::Review => "review",
             Status::Done => "done",
         }
     }
 
+    /// Accepts the legacy `ready` (renamed to `architecture`) and `spec`
+    /// (column removed) values so a database written by a previous build still
+    /// opens even before the migration runs.
     pub fn parse(value: &str) -> Option<Status> {
-        Status::ALL
-            .into_iter()
-            .find(|status| status.as_str() == value)
+        match value {
+            "ready" | "spec" => Some(Status::Architecture),
+            _ => Status::ALL
+                .into_iter()
+                .find(|status| status.as_str() == value),
+        }
     }
 
     /// Colours only: labels and hints come from the i18n catalogs.
     pub fn color(self) -> u32 {
         match self {
             Status::Backlog => 0x8B93A7,
-            Status::Spec => 0xA78BFA,
-            Status::Ready => 0x60A5FA,
+            Status::Architecture => 0x60A5FA,
             Status::Running => 0xFBBF24,
             Status::Review => 0xF472B6,
             Status::Done => 0x34D399,
@@ -61,8 +69,7 @@ impl Status {
     pub fn dot(self) -> u32 {
         match self {
             Status::Backlog => 0x6B7280,
-            Status::Spec => 0xA78BFA,
-            Status::Ready => 0x3B82F6,
+            Status::Architecture => 0x3B82F6,
             Status::Running => 0xF59E0B,
             Status::Review => 0xEC4899,
             Status::Done => 0x10B981,
@@ -146,46 +153,61 @@ impl ReviewVerdict {
     }
 }
 
+/// Agent that runs a ticket, derived from its column — never chosen by hand.
+///
+/// The `Orchestrator` is the only role without a column: it is the planner
+/// that decomposes a feature brief into backlog tickets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
-    Spec,
+    Orchestrator,
     Architect,
     #[default]
-    Coder,
+    Implementer,
     Reviewer,
 }
 
 impl Role {
-    pub const ALL: [Role; 4] = [Role::Spec, Role::Architect, Role::Coder, Role::Reviewer];
+    pub const ALL: [Role; 4] = [
+        Role::Orchestrator,
+        Role::Architect,
+        Role::Implementer,
+        Role::Reviewer,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Role::Spec => "spec",
+            Role::Orchestrator => "orchestrator",
             Role::Architect => "architect",
-            Role::Coder => "coder",
+            Role::Implementer => "implementer",
             Role::Reviewer => "reviewer",
         }
     }
 
+    /// Legacy values are mapped: `spec` became architecture work, `coder`
+    /// became the implementer.
     pub fn parse(value: &str) -> Option<Role> {
-        Role::ALL.into_iter().find(|role| role.as_str() == value)
+        match value {
+            "spec" => Some(Role::Architect),
+            "coder" => Some(Role::Implementer),
+            _ => Role::ALL.into_iter().find(|role| role.as_str() == value),
+        }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Role::Spec => "Spec",
+            Role::Orchestrator => "Orchestrator",
             Role::Architect => "Architect",
-            Role::Coder => "Coder",
+            Role::Implementer => "Implementer",
             Role::Reviewer => "Reviewer",
         }
     }
 
     pub fn color(self) -> u32 {
         match self {
-            Role::Spec => 0xA78BFA,
+            Role::Orchestrator => 0xA78BFA,
             Role::Architect => 0x38BDF8,
-            Role::Coder => 0x818CF8,
+            Role::Implementer => 0x818CF8,
             Role::Reviewer => 0xF472B6,
         }
     }
@@ -193,23 +215,22 @@ impl Role {
     /// Lucide icon name used by the GPUI icon set.
     pub fn icon(self) -> &'static str {
         match self {
-            Role::Spec => "sparkles",
+            Role::Orchestrator => "sparkles",
             Role::Architect => "git-fork",
-            Role::Coder => "terminal",
+            Role::Implementer => "terminal",
             Role::Reviewer => "check-check",
         }
     }
 
-    /// Type d'agent déterminé par la colonne où se trouve le ticket.
+    /// Agent type determined by the column where the ticket sits.
     ///
-    /// `Backlog` maps to the Spec agent (the first one to work on a raw ticket)
-    /// and `Done` to the Reviewer (the last one to run, with no functional
-    /// effect since that column is never launched).
+    /// Backlog and Architecture both belong to the Architect (a raw ticket is
+    /// refined before it is implemented), Running to the Implementer, Review
+    /// and Done to the Reviewer.
     pub fn for_status(status: Status) -> Role {
         match status {
-            Status::Backlog | Status::Spec => Role::Spec,
-            Status::Ready => Role::Architect,
-            Status::Running => Role::Coder,
+            Status::Backlog | Status::Architecture => Role::Architect,
+            Status::Running => Role::Implementer,
             Status::Review | Status::Done => Role::Reviewer,
         }
     }
@@ -349,6 +370,8 @@ pub struct LogEntry {
 pub struct FlowState {
     pub running: bool,
     pub stopping: bool,
+    /// The orchestrator agent is decomposing a feature brief right now.
+    pub planning: bool,
     pub active: Vec<i64>,
     /// Project the current flow targets (`None` when no flow is running).
     pub project_id: Option<i64>,
@@ -358,8 +381,7 @@ pub struct FlowState {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     pub backlog: i64,
-    pub spec: i64,
-    pub ready: i64,
+    pub architecture: i64,
     pub running: i64,
     pub review: i64,
     pub done: i64,
@@ -367,14 +389,13 @@ pub struct Stats {
 
 impl Stats {
     pub fn total(&self) -> i64 {
-        self.backlog + self.spec + self.ready + self.running + self.review + self.done
+        self.backlog + self.architecture + self.running + self.review + self.done
     }
 
     pub fn get(&self, status: Status) -> i64 {
         match status {
             Status::Backlog => self.backlog,
-            Status::Spec => self.spec,
-            Status::Ready => self.ready,
+            Status::Architecture => self.architecture,
             Status::Running => self.running,
             Status::Review => self.review,
             Status::Done => self.done,
@@ -384,8 +405,7 @@ impl Stats {
     pub fn add(&mut self, status: Status) {
         match status {
             Status::Backlog => self.backlog += 1,
-            Status::Spec => self.spec += 1,
-            Status::Ready => self.ready += 1,
+            Status::Architecture => self.architecture += 1,
             Status::Running => self.running += 1,
             Status::Review => self.review += 1,
             Status::Done => self.done += 1,
@@ -403,10 +423,9 @@ mod tests {
     #[test]
     fn role_is_derived_from_the_status() {
         let expected = [
-            (Status::Backlog, Role::Spec),
-            (Status::Spec, Role::Spec),
-            (Status::Ready, Role::Architect),
-            (Status::Running, Role::Coder),
+            (Status::Backlog, Role::Architect),
+            (Status::Architecture, Role::Architect),
+            (Status::Running, Role::Implementer),
             (Status::Review, Role::Reviewer),
             (Status::Done, Role::Reviewer),
         ];
@@ -419,5 +438,13 @@ mod tests {
                 status.as_str()
             );
         }
+    }
+
+    #[test]
+    fn legacy_statuses_and_roles_still_parse() {
+        assert_eq!(Status::parse("ready"), Some(Status::Architecture));
+        assert_eq!(Status::parse("spec"), Some(Status::Architecture));
+        assert_eq!(Role::parse("spec"), Some(Role::Architect));
+        assert_eq!(Role::parse("coder"), Some(Role::Implementer));
     }
 }

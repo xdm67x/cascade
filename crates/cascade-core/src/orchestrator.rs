@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use crate::agents::{self, AgentContext, AgentResult, ParentContext};
+use crate::agents::{self, planner, AgentContext, AgentResult, ParentContext};
 use crate::config::{AppConfig, ConfigManager};
 use crate::dag;
 use crate::db::{Database, TicketPatch};
@@ -28,6 +28,8 @@ pub struct Orchestrator {
     state: Mutex<FlowState>,
     active: Mutex<BTreeSet<i64>>,
     stop: Arc<AtomicBool>,
+    /// True while the orchestrator agent is planning a feature.
+    planning: Arc<AtomicBool>,
     flow: Mutex<Option<JoinHandle<()>>>,
     run_id: Mutex<String>,
     started_at: Mutex<Instant>,
@@ -40,6 +42,7 @@ impl Orchestrator {
             state: Mutex::new(FlowState::default()),
             active: Mutex::new(BTreeSet::new()),
             stop: Arc::new(AtomicBool::new(false)),
+            planning: Arc::new(AtomicBool::new(false)),
             flow: Mutex::new(None),
             run_id: Mutex::new(String::new()),
             started_at: Mutex::new(Instant::now()),
@@ -58,6 +61,7 @@ impl Orchestrator {
     pub fn snapshot(&self) -> FlowState {
         let mut state = self.state.lock().expect("flow state poisoned").clone();
         state.running = self.running();
+        state.planning = self.planning.load(Ordering::SeqCst);
         state.active = self
             .active
             .lock()
@@ -143,6 +147,7 @@ impl Orchestrator {
         *self.state.lock().expect("flow state poisoned") = FlowState {
             running: true,
             stopping: false,
+            planning: false,
             active: Vec::new(),
             project_id: Some(project.id),
             message: t(language, "flow.running_for", &[("key", &project.key)]),
@@ -182,6 +187,7 @@ impl Orchestrator {
         *self.state.lock().expect("flow state poisoned") = FlowState {
             running: false,
             stopping: false,
+            planning: false,
             active: Vec::new(),
             project_id: None,
             message: t(language, "flow.stopped", &[]),
@@ -280,6 +286,30 @@ impl Orchestrator {
             let max_parallel = config.max_parallel.max(1) as usize;
             let active_count = self.active.lock().map(|active| active.len()).unwrap_or(0);
             let mut free = max_parallel.saturating_sub(active_count);
+            // The orchestrator files new tickets in the backlog: the flow
+            // promotes the unblocked ones to Architecture so a freshly planned
+            // feature runs without dragging every card by hand.
+            let mut promoted = false;
+            for ticket in &tickets {
+                if self.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if ticket.status == Status::Backlog && !ticket.blocked() {
+                    let _ = self.db.set_status(ticket.id, Status::Architecture);
+                    let _ = self.db.add_log(
+                        ticket.id,
+                        LogLevel::Info,
+                        &t(language, "log.promoted", &[("code", &ticket.code)]),
+                        "",
+                    );
+                    promoted = true;
+                }
+            }
+            if promoted {
+                // Re-read the board next iteration so the promoted tickets are
+                // scheduled instead of the empty backlog snapshot.
+                continue;
+            }
             for ticket_id in dag::ready_ticket_ids(&tickets, &edges) {
                 if free == 0 || self.stop.load(Ordering::SeqCst) {
                     break;
@@ -314,7 +344,7 @@ impl Orchestrator {
             let tickets = self.db.list_tickets(Some(project.id)).unwrap_or_default();
             let remaining = tickets
                 .iter()
-                .filter(|ticket| ticket.status == Status::Ready)
+                .filter(|ticket| ticket.status == Status::Architecture)
                 .count();
             let review = tickets
                 .iter()
@@ -511,12 +541,16 @@ impl Orchestrator {
         );
         if config.effective_dry_run() {
             emit("info", &t(language, "log.dry_run", &[]));
+        } else if let Some(harness) = config.resolved_harness() {
+            emit(
+                "info",
+                &t(language, "log.harness", &[("harness", harness.label())]),
+            );
+        } else {
+            emit("warn", &t(language, "flow.no_harness", &[]));
         }
         let (workspace, note, level) = self.ticket_workspace(&ticket, &project, language);
         emit(level, &note);
-        if !config.effective_dry_run() && !config.has_credentials() {
-            emit("error", &t(language, "log.no_credentials", &[]));
-        }
         let context = self.context(&ticket, workspace.clone());
         for parent in &context.parents {
             let files = if parent.changed_files.is_empty() {
@@ -537,7 +571,7 @@ impl Orchestrator {
         let result: AgentResult = agents::run_agent(ticket.agent_role, &config, &context, &emit);
 
         if self.stop.load(Ordering::SeqCst) {
-            let _ = self.db.set_status(ticket_id, Status::Ready);
+            let _ = self.db.set_status(ticket_id, Status::Architecture);
             emit(
                 "warn",
                 &t(language, "log.ticket_cancelled", &[("code", &ticket.code)]),
@@ -566,13 +600,13 @@ impl Orchestrator {
 
             // 1. Publication — commit, push and open (or reuse) the PR.
             self.publish_ticket(&ticket, &project, &config, &emit);
-            if self.stopped(Status::Ready, &ticket, &emit) {
+            if self.stopped(Status::Architecture, &ticket, &emit) {
                 return;
             }
 
             // 2. Review — the Reviewer agent gets the bounded diff.
             let verdict = self.review_ticket(&ticket, &project, workspace, &config, &emit);
-            if self.stopped(Status::Ready, &ticket, &emit) {
+            if self.stopped(Status::Architecture, &ticket, &emit) {
                 return;
             }
 
@@ -590,8 +624,8 @@ impl Orchestrator {
                     Err(_) => Status::Review,
                 };
             } else if verdict == ReviewVerdict::ChangesRequested {
-                let _ = self.db.set_status(ticket_id, Status::Ready);
-                target = Status::Ready;
+                let _ = self.db.set_status(ticket_id, Status::Architecture);
+                target = Status::Architecture;
             } else {
                 let _ = self.db.set_status(ticket_id, Status::Review);
             }
@@ -990,113 +1024,218 @@ impl Orchestrator {
     }
 
     // ------------------------------------------------------------------ //
-    // Spec generation
+    // Feature planning (orchestrator agent)
     // ------------------------------------------------------------------ //
 
-    /// Blocking: call from a worker thread (the UI wraps it in `spawn_spec`).
-    pub fn generate_spec(self: &Arc<Self>, ticket_id: i64) -> Option<AgentResult> {
+    /// Decompose a feature brief into backlog tickets, asynchronously.
+    ///
+    /// The orchestrator agent runs in the project workspace (read-only
+    /// exploration), then the tickets and their dependencies are persisted in
+    /// one pass. Returns immediately; the UI polls the flow state and the
+    /// database signature to show the new backlog.
+    pub fn launch_task(
+        self: &Arc<Self>,
+        project_id: Option<i64>,
+        title: &str,
+        intent: &str,
+    ) -> (bool, String) {
         let language = self.language();
-        let ticket = self.db.get_ticket(ticket_id).ok().flatten()?;
-        if self
-            .active
-            .lock()
-            .map(|active| active.contains(&ticket_id))
-            .unwrap_or(false)
-        {
-            return Some(AgentResult::failed(t(language, "flow.spec_busy", &[])));
+        if self.planning.load(Ordering::SeqCst) {
+            return (false, t(language, "plan.already_running", &[]));
         }
-        {
-            let mut active = self.active.lock().expect("active set poisoned");
-            active.insert(ticket_id);
+        if intent.trim().is_empty() {
+            return (false, t(language, "plan.intent_required", &[]));
         }
-        let config = self.config().get();
-        let run_id = Uuid::new_v4().to_string();
-        let emit = |level: &str, message: &str| {
-            let level = match level {
-                "thinking" => LogLevel::Thinking,
-                "step" => LogLevel::Step,
-                "tool" => LogLevel::Tool,
-                "success" => LogLevel::Success,
-                "error" => LogLevel::Error,
-                "warn" => LogLevel::Warn,
-                _ => LogLevel::Info,
-            };
-            let _ = self.db.add_log(ticket_id, level, message, &run_id);
+        let project = match project_id {
+            Some(id) => self.db.get_project(id).ok().flatten(),
+            None => self.db.active_project().ok().flatten(),
         };
-        if ticket.status == Status::Backlog {
-            let _ = self.db.set_status(ticket_id, Status::Spec);
-        }
-        emit(
-            "step",
-            &t(language, "log.spec_start", &[("code", &ticket.code)]),
-        );
-        let workspace = match ticket
-            .project_id
-            .and_then(|id| self.db.get_project(id).ok().flatten())
-        {
-            Some(project) => crate::config::expand_tilde(&project.path),
-            None => config.workspace(),
+        let Some(project) = project else {
+            return (false, t(language, "flow.no_project", &[]));
         };
-        let result = if !workspace.is_dir() {
-            let message = t(
-                language,
-                "flow.project_missing",
-                &[("path", &workspace.display().to_string())],
-            );
-            emit("error", &message);
-            AgentResult::failed(message)
-        } else {
-            let context = self.context(&ticket, workspace);
-            agents::run_spec(&config, &context, &emit)
-        };
-        if result.success && !result.summary.trim().is_empty() {
-            let _ = self.db.update_ticket(
-                ticket_id,
-                &crate::db::TicketPatch {
-                    spec: Some(result.summary.clone()),
-                    ..Default::default()
-                },
-            );
-            emit(
-                "success",
-                &t(
-                    language,
-                    "log.spec_saved",
-                    &[("count", &result.summary.chars().count().to_string())],
-                ),
-            );
-        } else {
-            emit(
-                "error",
-                &t(
-                    language,
-                    "log.spec_failed",
-                    &[(
-                        "error",
-                        result
-                            .error
-                            .as_deref()
-                            .filter(|value| !value.trim().is_empty())
-                            .unwrap_or(&t(language, "log.spec_empty", &[])),
-                    )],
-                ),
-            );
+        if !crate::config::expand_tilde(&project.path).is_dir() {
+            let message = t(language, "flow.project_missing", &[("path", &project.path)]);
+            return (false, message);
         }
-        if let Ok(mut active) = self.active.lock() {
-            active.remove(&ticket_id);
-        }
-        Some(result)
-    }
 
-    /// Fire-and-forget spec generation for the UI (a background thread).
-    pub fn spawn_spec(self: &Arc<Self>, ticket_id: i64) {
+        self.planning.store(true, Ordering::SeqCst);
+        if let Ok(mut state) = self.state.lock() {
+            state.planning = true;
+            state.project_id = Some(project.id);
+            state.message = t(language, "plan.running", &[("title", title.trim())]);
+        }
+
         let orchestrator = self.clone();
+        let title = title.trim().to_string();
+        let intent = intent.trim().to_string();
         std::thread::Builder::new()
-            .name(format!("cascade-spec-{ticket_id}"))
+            .name("cascade-orchestrator".into())
             .spawn(move || {
-                let _ = orchestrator.generate_spec(ticket_id);
+                orchestrator.plan_feature(project, title, intent);
+                orchestrator.planning.store(false, Ordering::SeqCst);
+                if let Ok(mut state) = orchestrator.state.lock() {
+                    state.planning = false;
+                    state.project_id = None;
+                }
             })
             .ok();
+
+        (true, t(language, "plan.launched", &[]))
+    }
+
+    pub fn is_planning(&self) -> bool {
+        self.planning.load(Ordering::SeqCst)
+    }
+
+    /// Blocking body of [`launch_task`]: plan, create tickets, link them.
+    fn plan_feature(&self, project: Project, title: String, intent: String) {
+        let language = self.language();
+        let config = self.config().get();
+        let workspace = crate::config::expand_tilde(&project.path);
+        let run_id = Uuid::new_v4().to_string();
+        let lines = std::sync::Mutex::new(Vec::new());
+        {
+            let mut trail = lines.lock().expect("plan trail poisoned");
+            trail.push((
+                LogLevel::Step,
+                t(
+                    language,
+                    "plan.log_header",
+                    &[("title", if title.is_empty() { &intent } else { &title })],
+                ),
+            ));
+            if config.effective_dry_run() {
+                trail.push((LogLevel::Info, t(language, "log.dry_run", &[])));
+            }
+        }
+
+        let outcome = {
+            let record = |level: &str, message: &str| {
+                let level = match level {
+                    "thinking" => LogLevel::Thinking,
+                    "step" => LogLevel::Step,
+                    "tool" => LogLevel::Tool,
+                    "success" => LogLevel::Success,
+                    "error" => LogLevel::Error,
+                    "warn" => LogLevel::Warn,
+                    _ => LogLevel::Info,
+                };
+                lines
+                    .lock()
+                    .expect("plan trail poisoned")
+                    .push((level, message.to_string()));
+            };
+            planner::plan(&config, &workspace, &title, &intent, language, &record)
+        };
+        let mut lines = lines.into_inner().expect("plan trail poisoned");
+
+        if outcome.tickets.is_empty() {
+            let message = outcome
+                .error
+                .clone()
+                .unwrap_or_else(|| t(language, "plan.empty", &[]));
+            self.set_message(message);
+            return;
+        }
+
+        // Index in the plan -> created ticket id (`None` when creation failed),
+        // so a failed insert never shifts the dependencies of its neighbours.
+        let mut by_index: Vec<Option<i64>> = Vec::with_capacity(outcome.tickets.len());
+        let mut created = 0usize;
+        for planned in &outcome.tickets {
+            match self.db.create_ticket(
+                Some(project.id),
+                &planned.title,
+                &planned.intent,
+                Status::Backlog,
+                &planned.spec,
+            ) {
+                Ok(ticket) => {
+                    lines.push((
+                        LogLevel::Success,
+                        t(
+                            language,
+                            "plan.log_created",
+                            &[("code", &ticket.code), ("title", &ticket.title)],
+                        ),
+                    ));
+                    by_index.push(Some(ticket.id));
+                    created += 1;
+                }
+                Err(error) => {
+                    lines.push((
+                        LogLevel::Error,
+                        t(
+                            language,
+                            "plan.log_failed",
+                            &[("title", &planned.title), ("error", &error.to_string())],
+                        ),
+                    ));
+                    by_index.push(None);
+                }
+            }
+        }
+
+        for (index, planned) in outcome.tickets.iter().enumerate() {
+            let Some(Some(ticket_id)) = by_index.get(index) else {
+                continue;
+            };
+            let parents: Vec<i64> = planned
+                .depends_on
+                .iter()
+                .filter_map(|parent| by_index.get(*parent).copied().flatten())
+                .collect();
+            if parents.is_empty() {
+                continue;
+            }
+            match self.db.set_dependencies(*ticket_id, &parents) {
+                Ok((true, _)) => lines.push((
+                    LogLevel::Info,
+                    t(
+                        language,
+                        "plan.log_deps",
+                        &[
+                            ("count", &parents.len().to_string()),
+                            (
+                                "ids",
+                                &parents
+                                    .iter()
+                                    .map(|id| id.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                            ),
+                        ],
+                    ),
+                )),
+                Ok((false, message)) | Err(crate::db::DbError::Message(message)) => {
+                    lines.push((LogLevel::Warn, message))
+                }
+                Err(error) => lines.push((
+                    LogLevel::Warn,
+                    t(
+                        language,
+                        "plan.log_failed",
+                        &[("title", &planned.title), ("error", &error.to_string())],
+                    ),
+                )),
+            }
+        }
+
+        // The plan itself lives in the log of its first ticket: that is where
+        // the user looks when the decomposition needs a second pass.
+        if let Some(Some(first)) = by_index.first() {
+            for (level, message) in &lines {
+                let _ = self.db.add_log(*first, *level, message, &run_id);
+            }
+        }
+        self.set_message(t(
+            language,
+            "plan.done",
+            &[
+                ("count", &created.to_string()),
+                ("title", if title.is_empty() { &intent } else { &title }),
+            ],
+        ));
     }
 
     pub fn is_active(&self, ticket_id: i64) -> bool {

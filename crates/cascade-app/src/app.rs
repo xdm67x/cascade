@@ -19,14 +19,8 @@ use cascade_core::models::{Edge, FlowState, LogEntry, LogLevel, Project, Stats, 
 use cascade_core::orchestrator::Orchestrator;
 use cascade_core::theme as th;
 
-use crate::forms::{NewProjectForm, NewTicketForm, SettingsForm};
+use crate::forms::{NewProjectForm, NewTaskForm, NewTicketForm, SettingsForm};
 use crate::widgets::*;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum View {
-    Kanban,
-    Dag,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
@@ -37,6 +31,7 @@ pub enum DrawerTab {
 
 #[derive(Clone, PartialEq)]
 pub enum Modal {
+    NewTask,
     NewTicket,
     NewProject,
     Settings,
@@ -56,36 +51,6 @@ pub struct Toast {
     pub message: String,
     pub kind: ToastKind,
     pub serial: u64,
-}
-
-/// Pan/zoom state of the native DAG canvas.
-#[derive(Clone, Copy)]
-pub struct DagCamera {
-    pub zoom: f32,
-    pub offset: Point<Pixels>,
-    pub dragging: bool,
-    pub fitted: bool,
-    pub drag_start: Point<Pixels>,
-    pub drag_origin: Point<Pixels>,
-    /// Card currently under the pointer, used to light up its edges.
-    pub hover: Option<i64>,
-    /// Pane height chosen by the last fit (small graphs get a small pane).
-    pub height: f32,
-}
-
-impl Default for DagCamera {
-    fn default() -> Self {
-        DagCamera {
-            zoom: 1.0,
-            offset: Point::default(),
-            dragging: false,
-            fitted: false,
-            drag_start: Point::default(),
-            drag_origin: Point::default(),
-            hover: None,
-            height: 560.0,
-        }
-    }
 }
 
 /// Outcome of comparing the spec stored in the database with the drawer's
@@ -131,13 +96,15 @@ pub struct Cascade {
     pub signature: String,
     pub flow: FlowState,
 
-    pub view: View,
     pub selected: Option<i64>,
+    /// Column highlighted under the pointer during a drag.
+    pub drag_target: Option<Status>,
+    /// Ticket being dragged, shown in the drop placeholder.
+    pub drag_card: Option<(String, String)>,
     pub tab: DrawerTab,
     pub logs: Vec<LogEntry>,
     pub log_cursor: i64,
 
-    pub dag: DagCamera,
     #[allow(dead_code)]
     pub scroll_board: ScrollHandle,
     pub scroll_console: ScrollHandle,
@@ -158,6 +125,7 @@ pub struct Cascade {
     /// locales empêchent l'auto-remplacement.
     pub(crate) spec_refresh_pending: bool,
 
+    pub new_task: NewTaskForm,
     pub new_ticket: NewTicketForm,
     pub new_project: NewProjectForm,
     pub settings: SettingsForm,
@@ -189,12 +157,12 @@ impl Cascade {
             stats: Stats::default(),
             signature: String::new(),
             flow: FlowState::default(),
-            view: View::Kanban,
             selected: None,
+            drag_target: None,
+            drag_card: None,
             tab: DrawerTab::Spec,
             logs: Vec::new(),
             log_cursor: 0,
-            dag: DagCamera::default(),
             scroll_board: ScrollHandle::new(),
             scroll_console: ScrollHandle::new(),
             modal: None,
@@ -206,6 +174,7 @@ impl Cascade {
             drawer_form_ticket: None,
             drawer_loaded_spec: String::new(),
             spec_refresh_pending: false,
+            new_task: NewTaskForm::new(window, cx),
             new_ticket: NewTicketForm::new(window, cx),
             new_project: NewProjectForm::new(window, cx),
             settings: SettingsForm::new(window, cx),
@@ -218,21 +187,16 @@ impl Cascade {
         app
     }
 
-    /// Open a view without clicking around: `CASCADE_DEBUG_VIEW=dag`,
-    /// `dag-drawer`, `drawer`, `console`, `result`, `new-ticket`,
-    /// `new-project`, `settings`. Used for design review and screenshot
-    /// harnesses.
+    /// Open a modal or the drawer without clicking around:
+    /// `CASCADE_DEBUG_VIEW=drawer`, `console`, `result`, `new-task`,
+    /// `new-ticket`, `new-project`, `settings`. Used for design review and
+    /// screenshot harnesses.
     fn apply_debug_view(&mut self) {
         let Ok(view) = std::env::var("CASCADE_DEBUG_VIEW") else {
             return;
         };
         let first = self.tickets.first().map(|ticket| ticket.id);
         match view.as_str() {
-            "dag" => self.view = View::Dag,
-            "dag-drawer" => {
-                self.view = View::Dag;
-                self.selected = first;
-            }
             "drawer" => self.selected = first,
             "console" => {
                 self.selected = first;
@@ -242,6 +206,7 @@ impl Cascade {
                 self.selected = first;
                 self.tab = DrawerTab::Result;
             }
+            "new-task" => self.modal = Some(Modal::NewTask),
             "new-ticket" => self.modal = Some(Modal::NewTicket),
             "new-project" => self.modal = Some(Modal::NewProject),
             "settings" => self.modal = Some(Modal::Settings),
@@ -482,7 +447,6 @@ impl Cascade {
         self.active_project_id = Some(project_id);
         self.selected = None;
         self.drawer_form_ticket = None;
-        self.dag = DagCamera::default();
         self.reload();
         cx.notify();
     }
@@ -493,6 +457,8 @@ impl Cascade {
 
     pub fn move_ticket(&mut self, ticket_id: i64, status: Status, cx: &mut Context<Self>) {
         let language = self.language();
+        self.drag_target = None;
+        self.drag_card = None;
         let Some(ticket) = self.ticket(ticket_id).cloned() else {
             return;
         };
@@ -558,7 +524,8 @@ impl Cascade {
     pub fn request_delete_project(&mut self, project_id: i64, cx: &mut Context<Self>) {
         let language = self.language();
         let flow = self.orchestrator.snapshot();
-        let busy = (flow.running && self.orchestrator.flow_project_id() == Some(project_id))
+        let busy = self.orchestrator.is_planning()
+            || (flow.running && self.orchestrator.flow_project_id() == Some(project_id))
             || self.tickets.iter().any(|ticket| {
                 ticket.project_id == Some(project_id) && flow.active.contains(&ticket.id)
             });
@@ -587,7 +554,8 @@ impl Cascade {
         // Re-check the guard: the flow state may have changed since the modal
         // was opened.
         let flow = self.orchestrator.snapshot();
-        let busy = (flow.running && self.orchestrator.flow_project_id() == Some(project_id))
+        let busy = self.orchestrator.is_planning()
+            || (flow.running && self.orchestrator.flow_project_id() == Some(project_id))
             || self.tickets.iter().any(|ticket| {
                 ticket.project_id == Some(project_id) && flow.active.contains(&ticket.id)
             });
@@ -683,7 +651,7 @@ impl Cascade {
         if !self.save_ticket(cx) {
             return;
         }
-        let _ = self.db.set_status(ticket_id, Status::Ready);
+        let _ = self.db.set_status(ticket_id, Status::Architecture);
         let _ = self.db.add_log(
             ticket_id,
             LogLevel::Success,
@@ -763,23 +731,6 @@ impl Cascade {
         cx.notify();
     }
 
-    pub fn generate_spec(&mut self, cx: &mut Context<Self>) {
-        let language = self.language();
-        let Some(ticket_id) = self.selected else {
-            return;
-        };
-        if self.orchestrator.is_active(ticket_id) {
-            self.toast(t(language, "flow.spec_busy", &[]), ToastKind::Warning, cx);
-            return;
-        }
-        self.toast(
-            t(language, "drawer.spec_generating", &[]),
-            ToastKind::Info,
-            cx,
-        );
-        self.orchestrator.spawn_spec(ticket_id);
-    }
-
     /// Merge the PR of the selected ticket in `Review` on a worker thread
     /// (git/gh are blocking), then toast the outcome and reload the board.
     pub fn merge_pr(&mut self, ticket_id: i64, cx: &mut Context<Self>) {
@@ -830,7 +781,7 @@ impl Cascade {
         let Some(ticket_id) = self.selected else {
             return;
         };
-        let _ = self.db.set_status(ticket_id, Status::Ready);
+        let _ = self.db.set_status(ticket_id, Status::Architecture);
         let _ = self.db.add_log(
             ticket_id,
             LogLevel::Warn,
@@ -864,6 +815,8 @@ impl Cascade {
         let language = self.language();
         let flow = self.flow.clone();
         let running = flow.running || flow.stopping;
+        let planning = flow.planning;
+        let busy = running || planning;
         let active_project = self.project().cloned();
         let project_label = active_project
             .as_ref()
@@ -871,9 +824,10 @@ impl Cascade {
             .unwrap_or_else(|| self.tr("header.no_project_hint"));
         let projects: Vec<Project> = self.projects.clone();
         let active_id = self.active_project_id;
-        let view = self.view;
         let message = if flow.message.is_empty() {
-            if running {
+            if planning {
+                self.tr("plan.launched")
+            } else if running {
                 self.tr("header.flow_running")
             } else {
                 self.tr("header.idle")
@@ -952,7 +906,7 @@ impl Cascade {
             .border_color(rgb(th::BORDER))
             .bg(rgb(th::SURFACE))
             .max_w(px(340.0))
-            .child(if running {
+            .child(if busy {
                 dot_pulse()
             } else {
                 dot(th::FAINT, 6.0)
@@ -960,7 +914,7 @@ impl Cascade {
             .child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(if running {
+                    .text_color(if busy {
                         rgb(th::WARNING_TEXT)
                     } else {
                         rgb(th::MUTED)
@@ -968,7 +922,7 @@ impl Cascade {
                     .truncate()
                     .child(message),
             );
-        if running {
+        if busy {
             pill = pill
                 .border_color(rgb(th::WARNING).opacity(0.35))
                 .bg(rgb(th::WARNING).opacity(0.07));
@@ -982,6 +936,14 @@ impl Cascade {
                 cx,
             )
             .on_click(cx.listener(|this, _, _, cx| this.stop_flow(cx)))
+        } else if planning {
+            primary_button(
+                "run-flow",
+                self.tr("plan.launched"),
+                Some(IconName::Sparkles),
+                cx,
+            )
+            .opacity(0.6)
         } else {
             primary_button(
                 "run-flow",
@@ -1031,37 +993,6 @@ impl Cascade {
                 ),
             )
             .child(v_divider(26.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(3.0))
-                    .p(px(3.0))
-                    .rounded(px(th::RADIUS_MD))
-                    .bg(rgb(th::SURFACE))
-                    .border_1()
-                    .border_color(rgb(th::BORDER))
-                    .child(
-                        segment(
-                            "view-kanban",
-                            &self.tr("header.kanban"),
-                            view == View::Kanban,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view = View::Kanban;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        segment("view-dag", &self.tr("header.dag"), view == View::Dag, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view = View::Dag;
-                                this.dag.fitted = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
             .child(div().flex_1())
             .child(pill)
             .child(run_button)
@@ -1074,13 +1005,13 @@ impl Cascade {
             )
             .child(
                 ghost_button(
-                    "new-ticket",
-                    self.tr("header.new_ticket"),
-                    Some(IconName::Plus),
+                    "new-task",
+                    self.tr("header.new_task"),
+                    Some(IconName::Sparkles),
                     cx,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_modal(Modal::NewTicket, cx);
+                    this.open_modal(Modal::NewTask, cx);
                 })),
             )
     }
@@ -1108,6 +1039,7 @@ impl Cascade {
             self.settings_loaded = true;
         }
         let (title, subtitle, width) = match &modal {
+            Modal::NewTask => (self.tr("task.title"), self.tr("task.subtitle"), 640.0),
             Modal::NewTicket => (self.tr("ticket.title"), self.tr("ticket.subtitle"), 560.0),
             Modal::NewProject => (self.tr("project.title"), self.tr("project.subtitle"), 560.0),
             Modal::Settings => (
@@ -1121,6 +1053,7 @@ impl Cascade {
             }
         };
         let body: AnyElement = match modal {
+            Modal::NewTask => self.new_task_body(cx),
             Modal::NewTicket => self.new_ticket_body(cx),
             Modal::NewProject => self.new_project_body(cx),
             Modal::Settings => self.settings_body(cx),
@@ -1266,6 +1199,15 @@ impl Cascade {
                     .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
             );
         match modal {
+            Modal::NewTask => footer.child(
+                primary_button(
+                    "modal-start-task",
+                    self.tr("task.submit"),
+                    Some(IconName::Sparkles),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.submit_new_task(window, cx))),
+            ),
             Modal::NewTicket => footer.child(
                 primary_button(
                     "modal-create-ticket",
@@ -1384,10 +1326,7 @@ impl Render for Cascade {
             self.load_drawer_form(id, window, cx);
         }
         let header = self.header(window, cx);
-        let content: AnyElement = match self.view {
-            View::Kanban => self.board(window, cx).into_any_element(),
-            View::Dag => self.dag_view(window, cx).into_any_element(),
-        };
+        let content: AnyElement = self.board(window, cx);
         let drawer = self.selected.map(|_| self.drawer(window, cx));
         let modal = self.modal_layer(window, cx);
         let toast = self.toast_layer();

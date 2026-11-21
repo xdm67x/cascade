@@ -52,8 +52,8 @@ fn fixture(name: &str, auto_validate: bool) -> Fixture {
     }
 }
 
-fn ready_ticket(db: &Database, project: &Project, title: &str) -> Ticket {
-    db.create_ticket(Some(project.id), title, "intent", Status::Ready, "")
+fn architecture_ticket(db: &Database, project: &Project, title: &str) -> Ticket {
+    db.create_ticket(Some(project.id), title, "intent", Status::Architecture, "")
         .unwrap()
 }
 
@@ -81,15 +81,15 @@ fn dry_run_flow_completes_the_dag() {
     let fixture = fixture("dag", true);
     let db = &fixture.db;
 
-    let first = ready_ticket(db, &fixture.project, "Mettre en place un cache Redis");
-    // A ticket created in Ready is executed by the Architect, without any choice.
+    let first = architecture_ticket(db, &fixture.project, "Mettre en place un cache Redis");
+    // A ticket created in Architecture is executed by the Architect, without any choice.
     assert_eq!(first.agent_role, Role::Architect);
     let second = db
         .create_ticket(
             Some(fixture.project.id),
             "Tests d'intégration du cache",
             "Couvrir hit/miss et TTL",
-            Status::Ready,
+            Status::Architecture,
             "",
         )
         .unwrap();
@@ -102,7 +102,7 @@ fn dry_run_flow_completes_the_dag() {
             "",
         )
         .unwrap();
-    assert_eq!(third.agent_role, Role::Spec);
+    assert_eq!(third.agent_role, Role::Architect);
     assert!(db.set_dependencies(second.id, &[first.id]).unwrap().0);
 
     run_flow(&fixture.orchestrator, fixture.project.id);
@@ -122,8 +122,9 @@ fn dry_run_flow_completes_the_dag() {
         "second ticket: {:?}",
         second.status
     );
-    // A backlog ticket is not launched by the flow.
-    assert_eq!(third.status, Status::Backlog);
+    // A backlog ticket created for the flow is promoted to Architecture by the
+    // engine, so the whole board finishes.
+    assert_eq!(third.status, Status::Done);
     // The final columns carry their own derived role.
     assert_eq!(first.agent_role, Role::Reviewer);
     assert_eq!(second.agent_role, Role::Reviewer);
@@ -181,7 +182,7 @@ fn dry_run_flow_completes_the_dag() {
 #[test]
 fn dry_run_flow_creates_pr_reviews_and_merges() {
     let fixture = fixture("merge", true);
-    let ticket = ready_ticket(
+    let ticket = architecture_ticket(
         &fixture.db,
         &fixture.project,
         "Ajouter un endpoint /metrics",
@@ -219,7 +220,7 @@ fn dry_run_flow_creates_pr_reviews_and_merges() {
 #[test]
 fn dry_run_flow_pauses_on_review_then_human_merge() {
     let fixture = fixture("pause", false);
-    let ticket = ready_ticket(&fixture.db, &fixture.project, "Documenter le cache");
+    let ticket = architecture_ticket(&fixture.db, &fixture.project, "Documenter le cache");
 
     run_flow(&fixture.orchestrator, fixture.project.id);
 
@@ -284,8 +285,10 @@ fn merge_conflict_keeps_the_ticket_in_review() {
     let paths = AppPaths { home: home.clone() };
     let config = ConfigManager::in_memory(AppConfig {
         language: Language::En,
-        // A configured key disables the forced Dry-Run so the merge really runs.
-        api_key: "sk-test".into(),
+        // A custom harness disables the forced Dry-Run so the merge really
+        // runs; the command is never invoked by this test.
+        harness: cascade_core::config::Harness::Custom,
+        harness_command: "true".into(),
         dry_run: false,
         auto_validate: true,
         ..AppConfig::default()
@@ -300,7 +303,7 @@ fn merge_conflict_keeps_the_ticket_in_review() {
             "",
         )
         .unwrap();
-    let ticket = ready_ticket(&db, &project, "Conflicting work");
+    let ticket = architecture_ticket(&db, &project, "Conflicting work");
     db.update_ticket(
         ticket.id,
         &cascade_core::db::TicketPatch {

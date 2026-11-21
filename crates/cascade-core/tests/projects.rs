@@ -45,10 +45,10 @@ fn delete_project_cascades_tickets_and_repoints_active() {
         .unwrap();
 
     let first = db
-        .create_ticket(Some(alpha.id), "First", "", Status::Ready, "")
+        .create_ticket(Some(alpha.id), "First", "", Status::Architecture, "")
         .unwrap();
     let second = db
-        .create_ticket(Some(alpha.id), "Second", "", Status::Ready, "")
+        .create_ticket(Some(alpha.id), "Second", "", Status::Architecture, "")
         .unwrap();
     assert!(db.set_dependencies(second.id, &[first.id]).unwrap().0);
     db.add_log(first.id, LogLevel::Info, "hello", "").unwrap();
@@ -186,7 +186,7 @@ fn flow_project_id_tracks_the_flow() {
             Some(project.id),
             "Do something",
             "intent",
-            Status::Ready,
+            Status::Architecture,
             "",
         )
         .unwrap();

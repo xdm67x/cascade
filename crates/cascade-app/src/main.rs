@@ -2,7 +2,6 @@
 
 mod app;
 mod board;
-mod dag_view;
 mod drawer;
 mod forms;
 mod widgets;

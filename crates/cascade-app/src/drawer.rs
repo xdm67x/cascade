@@ -57,10 +57,7 @@ impl Cascade {
         let tab = self.tab;
 
         let mut actions = div().flex().items_center().gap(px(2.0));
-        if matches!(
-            ticket.status,
-            Status::Backlog | Status::Spec | Status::Ready
-        ) {
+        if matches!(ticket.status, Status::Backlog | Status::Architecture) {
             let id = ticket.id;
             actions = actions.child(
                 icon_button("drawer-run", IconName::Play, th::ACCENT_SOFT, cx)
@@ -402,15 +399,6 @@ impl Cascade {
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(
-                    ghost_button(
-                        "generate-spec",
-                        self.tr("drawer.generate"),
-                        Some(IconName::Sparkles),
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.generate_spec(cx))),
-                )
                 .child(
                     ghost_button(
                         "reload-form",

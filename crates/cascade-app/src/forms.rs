@@ -5,19 +5,22 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
-use cascade_core::config::{AppConfig, Provider};
-use cascade_core::i18n::{status_label as translated_status, t, Language};
+use cascade_core::config::{AppConfig, Harness};
+use cascade_core::i18n::{t, Language};
 use cascade_core::models::Status;
 use cascade_core::theme as th;
 
 use crate::app::{Cascade, ToastKind};
 use crate::widgets::*;
 
+pub struct NewTaskForm {
+    pub title: Entity<InputState>,
+    pub intent: Entity<TextareaState>,
+}
+
 pub struct NewTicketForm {
     pub title: Entity<InputState>,
     pub intent: Entity<TextareaState>,
-    pub status: Status,
-    pub auto_spec: bool,
 }
 
 pub struct NewProjectForm {
@@ -30,16 +33,21 @@ pub struct NewProjectForm {
 
 pub struct SettingsForm {
     pub language: Language,
-    pub provider: Provider,
-    pub model: Entity<InputState>,
-    pub api_key: Entity<InputState>,
-    pub api_base: Entity<InputState>,
+    pub harness: Harness,
+    pub harness_command: Entity<InputState>,
     pub parallel: Entity<InputState>,
-    pub steps: Entity<InputState>,
-    pub temperature: Entity<InputState>,
     pub dry_run: bool,
     pub auto_validate: bool,
     pub auto_pr: bool,
+}
+
+impl NewTaskForm {
+    pub fn new(window: &mut Window, cx: &mut Context<Cascade>) -> NewTaskForm {
+        NewTaskForm {
+            title: cx.new(|cx| InputState::new(window, cx)),
+            intent: cx.new(|cx| TextareaState::new(window, cx)),
+        }
+    }
 }
 
 impl NewTicketForm {
@@ -47,8 +55,6 @@ impl NewTicketForm {
         NewTicketForm {
             title: cx.new(|cx| InputState::new(window, cx)),
             intent: cx.new(|cx| TextareaState::new(window, cx)),
-            status: Status::Backlog,
-            auto_spec: false,
         }
     }
 }
@@ -73,13 +79,9 @@ impl SettingsForm {
         let config = AppConfig::default();
         SettingsForm {
             language: config.language,
-            provider: config.provider,
-            model: cx.new(|cx| InputState::new(window, cx)),
-            api_key: cx.new(|cx| InputState::new(window, cx)),
-            api_base: cx.new(|cx| InputState::new(window, cx)),
+            harness: config.harness,
+            harness_command: cx.new(|cx| InputState::new(window, cx)),
             parallel: cx.new(|cx| InputState::new(window, cx).default_value("3")),
-            steps: cx.new(|cx| InputState::new(window, cx).default_value("0")),
-            temperature: cx.new(|cx| InputState::new(window, cx).default_value("0.2")),
             dry_run: config.dry_run,
             auto_validate: config.auto_validate,
             auto_pr: config.auto_pr,
@@ -88,27 +90,15 @@ impl SettingsForm {
 
     pub fn load(&mut self, config: &AppConfig, window: &mut Window, cx: &mut Context<Cascade>) {
         self.language = config.language;
-        self.provider = config.provider;
+        self.harness = config.harness;
         self.dry_run = config.dry_run;
         self.auto_validate = config.auto_validate;
         self.auto_pr = config.auto_pr;
-        self.model.update(cx, |state, cx| {
-            state.set_value(config.model.clone(), window, cx)
-        });
-        self.api_key.update(cx, |state, cx| {
-            state.set_value(config.api_key.clone(), window, cx)
-        });
-        self.api_base.update(cx, |state, cx| {
-            state.set_value(config.api_base.clone(), window, cx)
+        self.harness_command.update(cx, |state, cx| {
+            state.set_value(config.harness_command.clone(), window, cx)
         });
         self.parallel.update(cx, |state, cx| {
             state.set_value(config.max_parallel.to_string(), window, cx)
-        });
-        self.steps.update(cx, |state, cx| {
-            state.set_value(config.max_steps.to_string(), window, cx)
-        });
-        self.temperature.update(cx, |state, cx| {
-            state.set_value(format!("{:.2}", config.temperature), window, cx)
         });
     }
 }
@@ -122,51 +112,110 @@ impl Cascade {
     }
 
     // ------------------------------------------------------------------ //
+    // New task (orchestrator)
+    // ------------------------------------------------------------------ //
+
+    /// One brief, no column picker: the orchestrator agent decides the split.
+    pub fn new_task_body(&mut self, _cx: &mut Context<Self>) -> AnyElement {
+        let title_input = self.new_task.title.clone();
+        let intent_input = self.new_task.intent.clone();
+        let config = self.config.get();
+        let harness = config.resolved_harness();
+        let mode = if config.effective_dry_run() {
+            "Dry-Run".to_string()
+        } else {
+            harness
+                .map(|harness| harness.label().to_string())
+                .unwrap_or_else(|| "Dry-Run".to_string())
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(section_label(self.tr("task.name")))
+            .child(Input::new(&title_input).h(px(36.0)))
+            .child(section_label(self.tr("task.intent")))
+            .child(Textarea::new(&intent_input).h(px(170.0)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .text_color(rgb(th::FAINT))
+                            .child(self.tr("task.hint")),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(11.0))
+                            .text_color(rgb(th::ACCENT_SOFT))
+                            .child(mode),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub fn submit_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let language = self.language();
+        let title = self.new_task.title.read(cx).value().trim().to_string();
+        let intent = self.new_task.intent.read(cx).value().trim().to_string();
+        if intent.is_empty() {
+            self.toast(
+                t(language, "task.intent_required", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        let Some(project_id) = self.active_project_id else {
+            self.toast(
+                t(language, "state.project_required", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        };
+        let (ok, message) = self
+            .orchestrator
+            .launch_task(Some(project_id), &title, &intent);
+        if !ok {
+            self.toast(message, ToastKind::Warning, cx);
+            return;
+        }
+        self.new_task
+            .title
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.new_task
+            .intent
+            .update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        self.close_modal(cx);
+        self.flow = self.orchestrator.snapshot();
+        self.toast(message, ToastKind::Positive, cx);
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------------ //
     // New ticket
     // ------------------------------------------------------------------ //
 
-    pub fn new_ticket_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let language = self.language();
-        let status = self.new_ticket.status;
-        let auto_spec = self.new_ticket.auto_spec;
+    pub fn new_ticket_body(&mut self, _cx: &mut Context<Self>) -> AnyElement {
         let title_input = self.new_ticket.title.clone();
         let intent_input = self.new_ticket.intent.clone();
-
-        // No agent picker: the column (status) decides which agent runs.
-        let status_button = select_field(
-            "new-ticket-status",
-            &self.tr("ticket.column_label"),
-            &translated_status(language, status.as_str()),
-            cx,
-        )
-        .w_full()
-        .dropdown_menu({
-            let view = cx.entity().downgrade();
-            move |menu, _, _cx| {
-                let mut menu = menu.min_w(px(220.0));
-                for option in Status::ALL {
-                    let label = translated_status(Language::Fr, option.as_str());
-                    let view = view.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(option == status)
-                            .on_click(move |_, _window, cx: &mut App| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.new_ticket.status = option;
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            }
-        });
 
         let config = self.config.get();
         let mode = if config.effective_dry_run() {
             "Dry-Run".to_string()
         } else {
-            config.model.clone()
+            config
+                .resolved_harness()
+                .map(|harness| harness.label().to_string())
+                .unwrap_or_else(|| "Dry-Run".to_string())
         };
 
         div()
@@ -177,21 +226,16 @@ impl Cascade {
             .child(Input::new(&title_input).h(px(36.0)))
             .child(section_label(self.tr("ticket.intent_label")))
             .child(Textarea::new(&intent_input).h(px(92.0)))
-            .child(status_button)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(12.0))
                     .child(
-                        Switch::new("new-ticket-auto-spec")
-                            .checked(auto_spec)
-                            .label(self.tr("ticket.auto_spec"))
-                            .color(rgb(th::ACCENT))
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.new_ticket.auto_spec = *checked;
-                                cx.notify();
-                            })),
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(th::FAINT))
+                            .child(self.tr("ticket.manual_hint")),
                     )
                     .child(div().flex_1())
                     .child(
@@ -224,17 +268,13 @@ impl Cascade {
             );
             return;
         };
-        match self.db.create_ticket(
-            Some(project_id),
-            &title,
-            &intent,
-            self.new_ticket.status,
-            "",
-        ) {
+        match self
+            .db
+            .create_ticket(Some(project_id), &title, &intent, Status::Backlog, "")
+        {
             Ok(ticket) => {
                 let id = ticket.id;
                 let code = ticket.code.clone();
-                let wants_spec = self.new_ticket.auto_spec;
                 self.new_ticket
                     .title
                     .update(cx, |state, cx| state.set_value(String::new(), window, cx));
@@ -250,9 +290,6 @@ impl Cascade {
                     ToastKind::Positive,
                     cx,
                 );
-                if wants_spec {
-                    self.orchestrator.spawn_spec(id);
-                }
             }
             Err(error) => self.toast(error.to_string(), ToastKind::Negative, cx),
         }
@@ -379,16 +416,39 @@ impl Cascade {
 
     pub fn settings_body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let language = self.settings.language;
-        let provider = self.settings.provider;
         let dry_run = self.settings.dry_run;
         let auto_validate = self.settings.auto_validate;
         let auto_pr = self.settings.auto_pr;
-        let model = self.settings.model.clone();
-        let api_key = self.settings.api_key.clone();
-        let api_base = self.settings.api_base.clone();
         let parallel = self.settings.parallel.clone();
-        let steps = self.settings.steps.clone();
-        let temperature = self.settings.temperature.clone();
+        let harness = self.settings.harness;
+        let harness_command = self.settings.harness_command.clone();
+
+        let view = cx.entity().downgrade();
+        let harness_button = select_field(
+            "settings-harness",
+            &self.tr("settings.harness"),
+            harness.label(),
+            cx,
+        )
+        .w_full()
+        .h(px(36.0))
+        .dropdown_menu(move |menu, _, _cx| {
+            let mut menu = menu.min_w(px(280.0));
+            for option in Harness::ALL {
+                let view = view.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(option.label())
+                        .checked(option == harness)
+                        .on_click(move |_, _window, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.settings.harness = option;
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            menu
+        });
 
         let view = cx.entity().downgrade();
         let language_button = select_field(
@@ -417,43 +477,6 @@ impl Cascade {
             menu
         });
 
-        let view = cx.entity().downgrade();
-        let provider_button = select_field(
-            "settings-provider",
-            &self.tr("settings.provider"),
-            provider.label(),
-            cx,
-        )
-        .w_full()
-        .h(px(36.0))
-        .dropdown_menu(move |menu, _, _cx| {
-            let mut menu = menu.min_w(px(240.0));
-            for option in Provider::ALL {
-                let view = view.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(option.label())
-                        .checked(option == provider)
-                        .on_click(move |_, window, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| {
-                                this.settings.provider = option;
-                                let default_model = option.default_model().to_string();
-                                let current = this.settings.model.read(cx).value().to_string();
-                                let is_default = Provider::ALL
-                                    .iter()
-                                    .any(|provider| provider.default_model() == current);
-                                if current.trim().is_empty() || is_default {
-                                    this.settings.model.update(cx, |state, cx| {
-                                        state.set_value(default_model, window, cx)
-                                    });
-                                }
-                                cx.notify();
-                            });
-                        }),
-                );
-            }
-            menu
-        });
-
         div()
             .flex()
             .flex_col()
@@ -467,76 +490,23 @@ impl Cascade {
                     .child(self.tr("settings.language_hint")),
             )
             .child(divider())
-            .child(section_label(self.tr("settings.model")))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .w(px(200.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(section_label(self.tr("settings.provider")))
-                            .child(provider_button),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(section_label(self.tr("settings.model_label")))
-                            .child(Input::new(&model).h(px(36.0))),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(section_label(self.tr("settings.api_key")))
-                    .child(Input::new(&api_key).h(px(36.0))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(section_label(self.tr("settings.api_base")))
-                    .child(Input::new(&api_base).h(px(36.0))),
-            )
+            .child(section_label(self.tr("settings.harness")))
+            .child(harness_button)
             .child(
                 div()
                     .text_size(px(11.0))
                     .text_color(rgb(th::FAINT))
-                    .child(self.tr("settings.api_hint")),
+                    .child(self.tr("settings.harness_hint")),
             )
+            .child(section_label(self.tr("settings.harness_command")))
+            .child(Input::new(&harness_command).h(px(36.0)))
             .child(divider())
             .child(section_label(self.tr("settings.execution")))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(12.0))
-                    .child(field_with_label(
-                        self.tr("settings.parallel"),
-                        &parallel,
-                        cx,
-                    ))
-                    .child(field_with_label(self.tr("settings.steps"), &steps, cx))
-                    .child(field_with_label(
-                        self.tr("settings.temperature"),
-                        &temperature,
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(rgb(th::FAINT))
-                    .child(self.tr("settings.steps_hint")),
-            )
+            .child(div().flex().gap(px(12.0)).child(field_with_label(
+                self.tr("settings.parallel"),
+                &parallel,
+                cx,
+            )))
             .child(
                 div()
                     .flex()
@@ -592,9 +562,6 @@ impl Cascade {
 
     pub fn submit_settings(&mut self, cx: &mut Context<Self>) {
         let language = self.language();
-        let model = self.settings.model.read(cx).value().trim().to_string();
-        let api_key = self.settings.api_key.read(cx).value().trim().to_string();
-        let api_base = self.settings.api_base.read(cx).value().trim().to_string();
         let parallel = self
             .settings
             .parallel
@@ -604,44 +571,24 @@ impl Cascade {
             .parse::<u32>()
             .unwrap_or(3)
             .clamp(1, 10);
-        let steps = self
-            .settings
-            .steps
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u32>()
-            .unwrap_or(0)
-            .clamp(0, 1_000);
-        let temperature = self
-            .settings
-            .temperature
-            .read(cx)
-            .value()
-            .trim()
-            .replace(',', ".")
-            .parse::<f32>()
-            .unwrap_or(0.2)
-            .clamp(0.0, 2.0);
         let language_choice = self.settings.language;
-        let provider = self.settings.provider;
+        let harness = self.settings.harness;
+        let harness_command = self
+            .settings
+            .harness_command
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         let dry_run = self.settings.dry_run;
         let auto_validate = self.settings.auto_validate;
         let auto_pr = self.settings.auto_pr;
 
         self.config.update(|config| {
             config.language = language_choice;
-            config.provider = provider;
-            config.model = if model.is_empty() {
-                provider.default_model().to_string()
-            } else {
-                model
-            };
-            config.api_key = api_key;
-            config.api_base = api_base;
+            config.harness = harness;
+            config.harness_command = harness_command;
             config.max_parallel = parallel;
-            config.max_steps = steps;
-            config.temperature = temperature;
             config.dry_run = dry_run;
             config.auto_validate = auto_validate;
             config.auto_pr = auto_pr;
