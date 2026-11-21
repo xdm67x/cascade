@@ -429,6 +429,7 @@ impl Cascade {
             cx,
         )
         .w_full()
+        .h(px(36.0))
         .dropdown_menu(move |menu, _, _cx| {
             let mut menu = menu.min_w(px(200.0));
             for option in Language::all() {
@@ -455,6 +456,7 @@ impl Cascade {
             cx,
         )
         .w_full()
+        .h(px(36.0))
         .dropdown_menu(move |menu, _, _cx| {
             let mut menu = menu.min_w(px(240.0));
             for option in Provider::ALL {
@@ -501,7 +503,15 @@ impl Cascade {
                 div()
                     .flex()
                     .gap(px(12.0))
-                    .child(div().w(px(200.0)).child(provider_button))
+                    .child(
+                        div()
+                            .w(px(200.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(section_label(self.tr("settings.provider")))
+                            .child(provider_button),
+                    )
                     .child(
                         div()
                             .flex_1()
