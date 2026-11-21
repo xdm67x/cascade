@@ -501,7 +501,7 @@ impl Database {
                     );
                 }
             }
-            self.prune_worktree_base(&project);
+            worktrees::prune_worktree_base(&project, &self.paths);
         }
         if self.config.get().active_project_id == Some(project_id) {
             let remaining = self.list_projects()?;
@@ -509,31 +509,6 @@ impl Database {
                 .update(|config| config.active_project_id = remaining.first().map(|p| p.id));
         }
         Ok(true)
-    }
-
-    /// Best-effort removal of the project's default worktree base folder.
-    ///
-    /// Only an **empty** directory located under `paths.worktrees()` may be
-    /// removed (paths are compared canonicalised); a custom `worktree_root`
-    /// defined on the project is never touched, wherever it points.
-    fn prune_worktree_base(&self, project: &Project) {
-        if !project.worktree_root.trim().is_empty() {
-            return;
-        }
-        let base = worktrees::worktree_base(project, &self.paths);
-        let floor = self.paths.worktrees();
-        let (Ok(base), Ok(floor)) = (base.canonicalize(), floor.canonicalize()) else {
-            return;
-        };
-        if !base.starts_with(&floor) || base == floor {
-            return;
-        }
-        let is_empty = std::fs::read_dir(&base)
-            .map(|mut entries| entries.next().is_none())
-            .unwrap_or(false);
-        if is_empty {
-            let _ = std::fs::remove_dir(&base);
-        }
     }
 
     // ------------------------------------------------------------------ //

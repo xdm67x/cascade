@@ -8,6 +8,7 @@
 //! Failures raise [`WorktreeError`] with a message meant for the agent console.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -214,6 +215,33 @@ fn registered_worktrees(repo: &Path) -> HashMap<PathBuf, String> {
         }
     }
     entries
+}
+
+/// Resolve a path as far as it exists on disk.
+///
+/// Existing paths are canonicalised (so a recorded path and the derived one
+/// compare equal however they are spelled); a path whose folder was erased is
+/// resolved through its closest existing ancestor, which is enough to match
+/// the registration git still holds for it.
+fn resolve_path(path: &Path) -> PathBuf {
+    if let Ok(resolved) = path.canonicalize() {
+        return resolved;
+    }
+    let mut missing: Vec<OsString> = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            missing.push(name.to_os_string());
+        }
+        if let Ok(mut resolved) = parent.canonicalize() {
+            for part in missing.iter().rev() {
+                resolved.push(part);
+            }
+            return resolved;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
 }
 
 /// Directory holding this project's worktrees.
@@ -448,8 +476,9 @@ pub fn remove_worktree(
 /// Returns `Ok(true)` when a checkout was actually deleted and `Ok(false)`
 /// when there was nothing to remove. Only a directory git registers on this
 /// repository, or one holding a `.git` *file* (a worktree root), is ever
-/// deleted: an arbitrary folder is left untouched. The `cascade/<code>` branch
-/// is always kept, so no ticket work is lost.
+/// deleted: an arbitrary folder is left untouched, and so is the project's
+/// main working tree. The `cascade/<code>` branch is always kept, so no ticket
+/// work is lost.
 pub fn remove_ticket_worktree(
     project: &Project,
     paths: &AppPaths,
@@ -467,6 +496,10 @@ pub fn remove_ticket_worktree(
     // parallel `ensure_worktree` on the same repository.
     let lock = repo_lock(&repo);
     let _guard = lock.lock().expect("worktree lock poisoned");
+    // The main working tree is listed by `git worktree list`, yet git refuses
+    // to remove it: a candidate resolving there must be skipped, not fail the
+    // whole ticket deletion.
+    let repo_root = repo.canonicalize().unwrap_or_else(|_| repo.clone());
 
     let mut candidates: Vec<PathBuf> = Vec::new();
     let recorded = recorded_path.trim();
@@ -475,24 +508,36 @@ pub fn remove_ticket_worktree(
     }
     candidates.push(worktree_path(project, paths, code));
 
-    let registered = registered_worktrees(&repo);
+    // Registered checkouts, normalised the same way as the candidates so an
+    // erased folder still matches the registration git remembers.
+    let registered: Vec<PathBuf> = registered_worktrees(&repo)
+        .keys()
+        .map(|path| resolve_path(path))
+        .collect();
+
     let mut handled: Vec<PathBuf> = Vec::new();
     let mut removed = false;
+    let mut stale_registration = false;
     for candidate in candidates {
         // Canonicalise what exists, compare raw paths otherwise: a recorded
         // path and the derived one may name the same folder differently.
-        let path = candidate
-            .canonicalize()
-            .unwrap_or_else(|_| candidate.clone());
+        let path = resolve_path(&candidate);
+        if path == repo_root {
+            continue;
+        }
         if handled.contains(&path) {
             continue;
         }
         handled.push(path.clone());
-        // Absent (or replaced by a plain file): nothing to reconcile.
+        let is_registered = registered.contains(&path);
+        // Absent (or replaced by a plain file): nothing to delete.
         if !path.is_dir() {
+            // Git may still hold a phantom registration (and the branch lock
+            // it implies) for a folder deleted without `worktree remove`.
+            stale_registration |= is_registered;
             continue;
         }
-        if registered.contains_key(&path) {
+        if is_registered {
             let target = path.display().to_string();
             let (status, output) = git(&["worktree", "remove", "--force", &target], &repo);
             if status != 0 {
@@ -522,6 +567,12 @@ pub fn remove_ticket_worktree(
             removed = true;
         }
         // Anything else is a user directory: never delete it.
+    }
+    if stale_registration {
+        // No folder to delete, but the worktree metadata must go: otherwise
+        // the branch stays locked and a later `ensure_worktree` sees a
+        // phantom checkout.
+        let _ = git(&["worktree", "prune"], &repo);
     }
     Ok(removed)
 }
@@ -688,6 +739,46 @@ mod tests {
         let removed = remove_ticket_worktree(&project, &paths, "TEST-3", &recorded, Language::En)
             .expect("a stale registration is not an error");
         assert!(!removed, "there was no folder left to delete");
+
+        // The phantom registration must be pruned: otherwise git keeps the
+        // branch locked and a later `ensure_worktree` believes the checkout
+        // still exists.
+        let (status, output) = git(&["worktree", "list", "--porcelain"], &repo_of(&project));
+        assert_eq!(status, 0);
+        assert!(
+            !output.contains(recorded.as_str()),
+            "git must forget the erased checkout, got: {output}"
+        );
+        assert_eq!(
+            output
+                .lines()
+                .filter(|line| line.starts_with("worktree "))
+                .count(),
+            1,
+            "only the main working tree may remain registered, got: {output}"
+        );
+        assert!(
+            branch_exists(&repo_of(&project), "cascade/test-3"),
+            "pruning the worktree metadata keeps the branch"
+        );
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn never_removes_the_project_root() {
+        let (root, project, paths) = scratch_project();
+        let repo = repo_of(&project);
+        let recorded = repo.display().to_string();
+
+        let removed = remove_ticket_worktree(&project, &paths, "ROOT-1", &recorded, Language::En)
+            .expect("git refuses to remove the main working tree: this is not an error");
+        assert!(!removed, "there is no ticket checkout to delete");
+        assert!(
+            repo.join(".git").is_dir(),
+            "the project repository is left untouched"
+        );
+        assert!(repo.is_dir());
 
         let _ = std::fs::remove_dir_all(root);
     }
