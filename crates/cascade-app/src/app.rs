@@ -67,6 +67,10 @@ pub struct DagCamera {
     pub fitted: bool,
     pub drag_start: Point<Pixels>,
     pub drag_origin: Point<Pixels>,
+    /// Card currently under the pointer, used to light up its edges.
+    pub hover: Option<i64>,
+    /// Pane height chosen by the last fit (small graphs get a small pane).
+    pub height: f32,
 }
 
 impl Default for DagCamera {
@@ -78,6 +82,8 @@ impl Default for DagCamera {
             fitted: false,
             drag_start: Point::default(),
             drag_origin: Point::default(),
+            hover: None,
+            height: 560.0,
         }
     }
 }
@@ -172,8 +178,9 @@ impl Cascade {
     }
 
     /// Open a view without clicking around: `CASCADE_DEBUG_VIEW=dag`,
-    /// `drawer`, `console`, `result`, `new-ticket`, `new-project`, `settings`.
-    /// Used for design review and screenshot harnesses.
+    /// `dag-drawer`, `drawer`, `console`, `result`, `new-ticket`,
+    /// `new-project`, `settings`. Used for design review and screenshot
+    /// harnesses.
     fn apply_debug_view(&mut self) {
         let Ok(view) = std::env::var("CASCADE_DEBUG_VIEW") else {
             return;
@@ -181,6 +188,10 @@ impl Cascade {
         let first = self.tickets.first().map(|ticket| ticket.id);
         match view.as_str() {
             "dag" => self.view = View::Dag,
+            "dag-drawer" => {
+                self.view = View::Dag;
+                self.selected = first;
+            }
             "drawer" => self.selected = first,
             "console" => {
                 self.selected = first;
@@ -1150,10 +1161,14 @@ impl Render for Cascade {
             .text_color(rgb(th::TEXT))
             .child(header)
             .child(
+                // The board keeps the full width: the drawer floats above it
+                // instead of pushing the columns around.
                 div()
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_h(px(0.0))
+                    .min_w(px(0.0))
                     .overflow_hidden()
                     .child(content)
                     .children(drawer),

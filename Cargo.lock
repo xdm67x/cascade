@@ -757,6 +757,7 @@ name = "cascade-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dagre",
  "rusqlite",
  "serde",
  "serde_json",
@@ -1177,6 +1178,17 @@ checksum = "ea691ed9f36489d087419b8b2ba3ef27d89621380b4178c73e2445a379e4e0f4"
 dependencies = [
  "link-section",
  "linktime-proc-macro",
+]
+
+[[package]]
+name = "dagre"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a166e8da25772821025c6c965c8a43825ccdce2b60ab0386fa876ae884f0806"
+dependencies = [
+ "log",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

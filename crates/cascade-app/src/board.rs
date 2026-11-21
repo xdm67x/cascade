@@ -297,17 +297,25 @@ impl Cascade {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .child(mono(ticket.code.clone(), 10.5, th::FAINT));
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .flex_shrink_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .child(mono(ticket.code.clone(), 10.5, th::FAINT)),
+            )
+            .child(div().flex_1());
         if ticket.status == Status::Running {
             head = head.child(
                 div()
+                    .flex_shrink_0()
                     .w(px(6.0))
                     .h(px(6.0))
                     .rounded_full()
                     .bg(rgb(th::WARNING)),
             );
         }
-        head = head.child(div().flex_1());
         if !ticket.spec.trim().is_empty() {
             head = head.child(
                 Icon::new(IconName::FileText)
@@ -315,9 +323,18 @@ impl Cascade {
                     .text_color(rgb(th::FAINT)),
             );
         }
-        head = head.child(role_chip(ticket.agent_role));
 
-        let mut meta = div().flex().items_center().gap(px(5.0)).mt(px(8.0));
+        // Everything micro — role, dependencies, blocking, touched files — goes
+        // on a wrapping row: a narrow column pushes the badges to a new line
+        // instead of painting them outside the card.
+        let mut meta = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(5.0))
+            .mt(px(8.0))
+            .min_w(px(0.0))
+            .child(role_chip(ticket.agent_role));
         if ticket.status == Status::Running {
             meta = meta.child(
                 div()
@@ -403,6 +420,8 @@ impl Cascade {
             .id(SharedString::from(format!("card-{id}")))
             .flex()
             .flex_col()
+            .min_w(px(0.0))
+            .w_full()
             .p(px(11.0))
             .rounded(px(th::RADIUS_MD))
             .bg(rgb(th::SURFACE))
@@ -435,6 +454,7 @@ impl Cascade {
             .child(
                 div()
                     .mt(px(4.0))
+                    .min_w(px(0.0))
                     .text_size(px(12.8))
                     .text_color(rgb(th::TEXT_STRONG))
                     .child(ticket.title.clone()),

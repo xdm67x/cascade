@@ -30,6 +30,7 @@
 "common.delete": "Supprimer"
 "common.save": "Enregistrer"
 "common.unknown": "inconnue"
+"dag.click_hint": "Cliquez un ticket pour ouvrir son inspecteur en surimpression."
 "dag.cycle_title": "Cycle détecté dans les dépendances — le flot ne peut pas démarrer."
 "dag.done": "terminés"
 "dag.empty_body": "Créez des tickets puis liez-les dans l'inspecteur (onglet Spécification)."

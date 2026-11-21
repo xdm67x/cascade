@@ -17,6 +17,7 @@ thiserror = "2"
 rusqlite = { version = "0.37", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+dagre = "0.1.2"
 
 [profile.dev]
 opt-level = 1

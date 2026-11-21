@@ -5,9 +5,11 @@
 //! UI. Convention: an edge `ticket -> depends_on` means *ticket is blocked by
 //! `depends_on`*, i.e. the parent must reach `done` first.
 //!
-//! `layout` replaces the Mermaid/dagre rendering of the Python version: the
-//! graph is ranked here (longest path from the roots, barycentre ordering to
-//! reduce crossings) and drawn natively by the GPUI DAG canvas.
+//! `layout` delegates the placement to [dagre](https://crates.io/crates/dagre),
+//! the pure-Rust port of dagre.js — the Sugiyama pipeline mermaid and d2 use
+//! (network-simplex ranking, barycentre crossing minimisation, Brandes-Köpf
+//! coordinates, edge routing through waypoints). We only convert the result to
+//! plain coordinates so the GPUI canvas can paint it without a web view.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -307,6 +309,7 @@ pub fn critical_path<T: TicketLike>(tickets: &[T], edges: &[Edge]) -> Vec<i64> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphNode {
     pub id: i64,
+    /// Top-left corner, not the centre dagre hands back.
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -315,11 +318,13 @@ pub struct GraphNode {
     pub rank: usize,
 }
 
-/// One edge of the laid-out graph, parents drawn before children.
+/// One edge of the laid-out graph, with the route dagre computed for it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GraphEdge {
     pub parent: i64,
     pub child: i64,
+    /// Waypoints from the parent's border to the child's border.
+    pub points: Vec<(f32, f32)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -330,172 +335,172 @@ pub struct GraphLayout {
     pub height: f32,
 }
 
-pub const NODE_WIDTH: f32 = 196.0;
-pub const NODE_HEIGHT: f32 = 44.0;
-pub const COLUMN_GAP: f32 = 72.0;
-pub const ROW_GAP: f32 = 22.0;
-pub const GRAPH_MARGIN: f32 = 18.0;
+pub const NODE_WIDTH: f32 = 204.0;
+pub const NODE_HEIGHT: f32 = 46.0;
+/// Horizontal gap between two dependency levels.
+pub const RANK_GAP: f32 = 66.0;
+/// Vertical gap between two nodes of the same level.
+pub const NODE_GAP: f32 = 24.0;
+pub const GRAPH_MARGIN: f32 = 22.0;
 
-/// Compute the left-to-right layered layout of the DAG.
+/// Left-to-right layered layout of the DAG, via dagre.
 ///
-/// Ranking uses the longest path from a root so every edge points to the
-/// right, and two barycentre passes order the nodes inside a rank to keep the
-/// crossing count low. Cyclic graphs fall back to input order instead of
-/// looping: the UI shows the cycle banner in that case.
+/// Edges are registered parent → child so dagre ranks ancestors first, and the
+/// waypoints it returns already run from the parent's right border to the
+/// child's left border. Cycles are handled by dagre's own acyclic pass, so the
+/// canvas always gets coordinates even when the data is invalid.
 pub fn layout(ids: &[i64], edges: &[Edge]) -> GraphLayout {
-    let known: BTreeSet<i64> = ids.iter().copied().collect();
-    let edges: Vec<GraphEdge> = edges
-        .iter()
-        .filter(|(child, parent)| known.contains(child) && known.contains(parent))
-        .map(|(child, parent)| GraphEdge {
-            parent: *parent,
-            child: *child,
-        })
-        .collect();
     if ids.is_empty() {
         return GraphLayout::default();
     }
+    let known: BTreeSet<i64> = ids.iter().copied().collect();
 
-    let parents = build_parents(
-        &edges
-            .iter()
-            .map(|edge| (edge.child, edge.parent))
-            .collect::<Vec<_>>(),
-    );
-    let children = build_children(
-        &edges
-            .iter()
-            .map(|edge| (edge.child, edge.parent))
-            .collect::<Vec<_>>(),
-    );
-
-    // Rank = longest path from a root (Kahn order keeps it cycle-safe).
-    let mut rank: HashMap<i64, usize> = ids.iter().map(|id| (*id, 0)).collect();
-    if let Ok(order) = topological_order(ids, &edges.iter().map(|e| (e.child, e.parent)).collect::<Vec<_>>()) {
-        for node in order {
-            let mut next = 0;
-            if let Some(parent_ids) = parents.get(&node) {
-                for parent in parent_ids {
-                    next = next.max(rank.get(parent).copied().unwrap_or(0) + 1);
-                }
-            }
-            rank.insert(node, next);
-        }
-    }
-
-    let max_rank = rank.values().copied().max().unwrap_or(0);
-    let mut columns: Vec<Vec<i64>> = vec![Vec::new(); max_rank + 1];
+    let mut graph = dagre::graph::Graph::with_options(dagre::graph::GraphOptions {
+        directed: true,
+        multigraph: false,
+        compound: false,
+    });
     for id in ids {
-        columns[rank[id]].push(*id);
+        graph.set_node(
+            id.to_string(),
+            Some(dagre::NodeLabel {
+                width: f64::from(NODE_WIDTH),
+                height: f64::from(NODE_HEIGHT),
+                ..Default::default()
+            }),
+        );
     }
 
-    // Barycentre ordering: place nodes under the average row of their parents,
-    // then push them apart to keep a stable gap.
-    let mut row: HashMap<i64, f32> = HashMap::new();
-    for (index, column) in columns.iter().enumerate() {
-        for (position, id) in column.iter().enumerate() {
-            row.insert(*id, position as f32 + if index == 0 { 0.5 } else { 0.0 });
-        }
-    }
-    for _ in 0..2 {
-        for (index, column) in columns.iter_mut().enumerate() {
-            if index == 0 {
-                continue;
-            }
-            column.sort_by(|a, b| {
-                let score = |id: &i64| {
-                    parents
-                        .get(id)
-                        .map(|parent_ids| {
-                            let values: Vec<f32> = parent_ids
-                                .iter()
-                                .filter_map(|parent| row.get(parent).copied())
-                                .collect();
-                            if values.is_empty() {
-                                f32::MAX
-                            } else {
-                                values.iter().sum::<f32>() / values.len() as f32
-                            }
-                        })
-                        .unwrap_or(f32::MAX)
-                };
-                score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal)
-            });
-            for (position, id) in column.iter().enumerate() {
-                row.insert(*id, position as f32);
-            }
-        }
-    }
-
-    // Reverse pass: align parents over the average row of their children.
-    for (index, column) in columns.iter_mut().enumerate().rev() {
-        if index == max_rank {
+    let mut pairs: Vec<(i64, i64)> = Vec::new();
+    for (child, parent) in edges {
+        if child == parent || !known.contains(child) || !known.contains(parent) {
             continue;
         }
-        column.sort_by(|a, b| {
-            let score = |id: &i64| {
-                children
-                    .get(id)
-                    .map(|child_ids| {
-                        let values: Vec<f32> = child_ids
-                            .iter()
-                            .filter_map(|child| row.get(child).copied())
-                            .collect();
-                        if values.is_empty() {
-                            f32::MAX
-                        } else {
-                            values.iter().sum::<f32>() / values.len() as f32
-                        }
-                    })
-                    .unwrap_or(f32::MAX)
-            };
-            score(a).partial_cmp(&score(b)).unwrap_or(std::cmp::Ordering::Equal)
-        });
-        for (position, id) in column.iter().enumerate() {
-            row.insert(*id, position as f32);
+        if pairs.contains(&(*parent, *child)) {
+            continue;
         }
+        pairs.push((*parent, *child));
+        graph.set_edge(
+            parent.to_string(),
+            child.to_string(),
+            Some(dagre::EdgeLabel::default()),
+            None,
+        );
     }
 
-    // Convert ranks/rows into pixel coordinates, centring each column.
-    let tallest = columns.iter().map(Vec::len).max().unwrap_or(1) as f32;
-    let mut nodes = Vec::with_capacity(ids.len());
-    for (index, column) in columns.iter().enumerate() {
-        let column_height =
-            column.len() as f32 * NODE_HEIGHT + (column.len().saturating_sub(1)) as f32 * ROW_GAP;
-        let offset = (tallest * NODE_HEIGHT + (tallest - 1.0) * ROW_GAP - column_height) / 2.0;
-        for (position, id) in column.iter().enumerate() {
-            nodes.push(GraphNode {
-                id: *id,
-                x: GRAPH_MARGIN + index as f32 * (NODE_WIDTH + COLUMN_GAP),
-                y: GRAPH_MARGIN + offset + position as f32 * (NODE_HEIGHT + ROW_GAP),
-                width: NODE_WIDTH,
-                height: NODE_HEIGHT,
-                rank: index,
-            });
-        }
-    }
+    dagre::layout(
+        &mut graph,
+        Some(dagre::LayoutOptions {
+            rankdir: dagre::RankDir::LR,
+            nodesep: f64::from(NODE_GAP),
+            ranksep: f64::from(RANK_GAP),
+            marginx: f64::from(GRAPH_MARGIN),
+            marginy: f64::from(GRAPH_MARGIN),
+            ..Default::default()
+        }),
+    );
+
+    let mut nodes: Vec<GraphNode> = graph
+        .nodes()
+        .iter()
+        .filter_map(|key| {
+            let id = key.parse::<i64>().ok()?;
+            let label = graph.node(key)?;
+            let (x, y) = (label.x?, label.y?);
+            Some(GraphNode {
+                id,
+                x: (x - label.width / 2.0) as f32,
+                y: (y - label.height / 2.0) as f32,
+                width: label.width as f32,
+                height: label.height as f32,
+                rank: label.rank.unwrap_or(0).max(0) as usize,
+            })
+        })
+        .collect();
     nodes.sort_by(|left, right| {
         left.rank
             .cmp(&right.rank)
-            .then(left.y.partial_cmp(&right.y).unwrap_or(std::cmp::Ordering::Equal))
+            .then(left.y.total_cmp(&right.y))
     });
 
-    let width = if nodes.is_empty() {
-        0.0
-    } else {
-        nodes.iter().map(|node| node.x + node.width).fold(0.0, f32::max) + GRAPH_MARGIN
-    };
-    let height = if nodes.is_empty() {
-        0.0
-    } else {
-        nodes.iter().map(|node| node.y + node.height).fold(0.0, f32::max) + GRAPH_MARGIN
-    };
+    let by_id: HashMap<i64, &GraphNode> = nodes.iter().map(|node| (node.id, node)).collect();
+    let mut routed: Vec<GraphEdge> = Vec::with_capacity(pairs.len());
+    for (parent, child) in pairs {
+        let Some(label) = graph.edge(&parent.to_string(), &child.to_string(), None) else {
+            continue;
+        };
+        let mut points: Vec<(f32, f32)> = label
+            .points
+            .iter()
+            .map(|point| (point.x as f32, point.y as f32))
+            .collect();
+        let (Some(parent_node), Some(child_node)) = (by_id.get(&parent), by_id.get(&child)) else {
+            continue;
+        };
+        snap_route(&mut points, parent_node, child_node);
+        routed.push(GraphEdge {
+            parent,
+            child,
+            points,
+        });
+    }
+
+    let (graph_width, graph_height) = graph
+        .graph_label::<dagre::GraphLabel>()
+        .map(|label| (label.width as f32, label.height as f32))
+        .unwrap_or_default();
+    let width = nodes
+        .iter()
+        .map(|node| node.x + node.width)
+        .fold(graph_width, f32::max);
+    let height = nodes
+        .iter()
+        .map(|node| node.y + node.height)
+        .fold(graph_height, f32::max);
+
     GraphLayout {
         nodes,
-        edges,
+        edges: routed,
         width,
         height,
     }
+}
+
+/// Dock both ends of a route on the exact node border: dagre's first and last
+/// waypoints can sit a few pixels inside the box, which reads as a line
+/// piercing the card.
+fn snap_route(points: &mut [(f32, f32)], parent: &GraphNode, child: &GraphNode) {
+    if points.len() < 2 {
+        return;
+    }
+    let last = points.len() - 1;
+    let start = border_point(parent, points[1]);
+    let end = border_point(child, points[last - 1]);
+    points[0] = start;
+    points[last] = end;
+}
+
+/// Where the segment `centre -> toward` leaves the node's rectangle.
+fn border_point(node: &GraphNode, toward: (f32, f32)) -> (f32, f32) {
+    let center_x = node.x + node.width / 2.0;
+    let center_y = node.y + node.height / 2.0;
+    let dx = toward.0 - center_x;
+    let dy = toward.1 - center_y;
+    if dx.abs() < 0.01 && dy.abs() < 0.01 {
+        return (center_x + node.width / 2.0, center_y);
+    }
+    let tx = if dx.abs() > 0.01 {
+        (node.width / 2.0) / dx.abs()
+    } else {
+        f32::INFINITY
+    };
+    let ty = if dy.abs() > 0.01 {
+        (node.height / 2.0) / dy.abs()
+    } else {
+        f32::INFINITY
+    };
+    let scale = tx.min(ty).min(1.0);
+    (center_x + dx * scale, center_y + dy * scale)
 }
 
 #[cfg(test)]
@@ -578,18 +583,65 @@ mod tests {
         let graph = layout(&ids, &[(2, 1), (3, 2), (3, 1), (4, 1)]);
         let by_id: HashMap<i64, &GraphNode> =
             graph.nodes.iter().map(|node| (node.id, node)).collect();
-        assert_eq!(by_id[&1].rank, 0);
-        assert_eq!(by_id[&2].rank, 1);
-        assert_eq!(by_id[&3].rank, 2);
-        assert_eq!(by_id[&4].rank, 1);
-        assert!(by_id[&4].y != by_id[&2].y, "nodes of a rank must not overlap");
+        assert_eq!(graph.nodes.len(), 4);
+        for edge in &graph.edges {
+            assert!(
+                by_id[&edge.parent].rank < by_id[&edge.child].rank ||
+                    by_id[&edge.parent].x < by_id[&edge.child].x,
+                "parents must sit left of their children"
+            );
+        }
         assert!(graph.width > 0.0 && graph.height > 0.0);
         assert_eq!(graph.edges.len(), 4);
+        assert!(graph.edges.iter().all(|edge| edge.points.len() >= 2));
+    }
+
+    #[test]
+    fn layout_nodes_never_overlap() {
+        let ids = [1, 2, 3, 4, 5, 6];
+        let graph = layout(&ids, &[(2, 1), (3, 1), (4, 2), (5, 2), (6, 3)]);
+        for (index, left) in graph.nodes.iter().enumerate() {
+            for right in graph.nodes.iter().skip(index + 1) {
+                let apart = left.x + left.width <= right.x
+                    || right.x + right.width <= left.x
+                    || left.y + left.height <= right.y
+                    || right.y + right.height <= left.y;
+                assert!(apart, "nodes {} and {} overlap", left.id, right.id);
+            }
+        }
+    }
+
+    #[test]
+    fn edges_start_and_end_on_node_borders() {
+        let ids = [1, 2, 3];
+        let graph = layout(&ids, &[(2, 1), (3, 2)]);
+        let by_id: HashMap<i64, &GraphNode> =
+            graph.nodes.iter().map(|node| (node.id, node)).collect();
+        let epsilon = 0.5;
+        for edge in &graph.edges {
+            let parent = by_id[&edge.parent];
+            let child = by_id[&edge.child];
+            let start = edge.points.first().copied().unwrap();
+            let end = edge.points.last().copied().unwrap();
+            assert!(
+                (start.0 - (parent.x + parent.width)).abs() < epsilon
+                    || (start.1 - parent.y).abs() < epsilon
+                    || (start.1 - (parent.y + parent.height)).abs() < epsilon,
+                "edge leaves the parent border: {start:?}"
+            );
+            assert!(
+                (end.0 - child.x).abs() < epsilon
+                    || (end.1 - child.y).abs() < epsilon
+                    || (end.1 - (child.y + child.height)).abs() < epsilon,
+                "edge stops on the child border: {end:?}"
+            );
+        }
     }
 
     #[test]
     fn layout_survives_a_cycle() {
         let graph = layout(&[1, 2], &[(1, 2), (2, 1)]);
         assert_eq!(graph.nodes.len(), 2);
+        assert!(graph.nodes.iter().all(|node| node.x.is_finite() && node.y.is_finite()));
     }
 }

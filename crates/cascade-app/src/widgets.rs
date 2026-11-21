@@ -143,27 +143,34 @@ pub fn icon_for_role(role: Role) -> IconName {
 /// Small mono badge for dependency codes (`dep-badge`).
 pub fn dep_badge(label: impl Into<SharedString>, icon: Option<IconName>, blocked: bool) -> Div {
     let (fg, bg, border) = if blocked {
-        (0xFCA5A5u32, 0xEF4444u32, 0xEF4444u32)
+        (0xFCA5A5u32, rgb(0xEF4444).opacity(0.18), rgb(0xEF4444).opacity(0.5))
     } else {
-        (th::MUTED, th::SURFACE_2, th::BORDER)
+        (th::MUTED, rgb(th::SURFACE_2), rgb(th::BORDER))
     };
     let mut badge = div()
         .flex()
+        .flex_shrink(1.0)
+        .min_w(px(0.0))
+        .max_w(px(132.0))
         .items_center()
         .gap(px(3.0))
         .px(px(5.0))
         .py(px(1.0))
         .rounded(px(4.0))
-        .bg(rgb(bg))
+        .bg(bg)
         .border_1()
-        .border_color(rgb(border))
+        .border_color(border)
         .font_family(th::FONT_MONO)
         .text_size(px(9.8))
         .text_color(rgb(fg));
     if let Some(name) = icon {
-        badge = badge.child(Icon::new(name).size(px(9.5)).text_color(rgb(fg)));
+        badge = badge.child(
+            div()
+                .flex_shrink_0()
+                .child(Icon::new(name).size(px(9.5)).text_color(rgb(fg))),
+        );
     }
-    badge.child(label.into())
+    badge.child(div().truncate().min_w(px(0.0)).child(label.into()))
 }
 
 pub fn stat_chip(value: impl Into<SharedString>, label: impl Into<SharedString>, color: u32) -> Div {

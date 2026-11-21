@@ -77,14 +77,21 @@ by the flow engine).
 
 ### DAG view (native)
 
-The dependency graph is laid out and drawn natively — no Mermaid, no web view:
+The dependency graph is laid out by [dagre](https://crates.io/crates/dagre) — the pure-Rust
+port of dagre.js, i.e. the Sugiyama pipeline mermaid and d2 use — and painted by the GPUI
+canvas: no Mermaid, no web view, no external `dot` binary.
 
-- ranking by longest path from the roots (every edge points right), barycentre ordering to
-  limit crossings;
-- pan with the mouse, zoom with the wheel or the − / % / + bar, refit on demand;
-- bottlenecks (2+ downstream tickets) get a thicker accent border, cycles are reported with
-  their path, blocked tickets are dimmed;
-- legend and execution waves below the canvas, click a node to open the ticket.
+- network-simplex ranking, barycentre crossing minimisation, Brandes-Köpf coordinates, and
+  edge routing through waypoints (LR: every arrow points right);
+- edges are painted on a background layer and docked on the card borders with arrowheads, so
+  a line never crosses a frame; the connected edges light up when a card is hovered;
+- pan with the mouse, zoom with the wheel (anchored on the pane centre) or the − / % / + bar,
+  double-click (or the ⤢ button) to refit;
+- bottlenecks (2+ downstream tickets) get a thicker accent border, cycles are reported in red,
+  blocked tickets get a red status bar;
+- the pane shrinks around small graphs, and the detail panel floats *above* the board instead
+  of pushing it around;
+- legend and execution waves below the canvas, click a card to open the ticket.
 
 ---
 
@@ -94,7 +101,7 @@ The dependency graph is laid out and drawn natively — no Mermaid, no web view:
 crates/cascade-core/            UI-agnostic engine (no GPUI dependency)
   models.rs                     Status/Role/Project/Ticket/LogEntry/Stats
   db.rs                         rusqlite, SQLAlchemy-compatible schema, migrations, seed
-  dag.rs                        topological sort, cycles, waves, critical path, graph layout
+  dag.rs                        topological sort, cycles, waves, critical path, dagre layout
   worktrees.rs                  git worktree lifecycle (one checkout per ticket)
   config.rs                     ~/.cascade/config.json (providers, models, policy)
   i18n.rs + locales/*.yml       FR/EN catalogs embedded with include_str!
@@ -104,8 +111,8 @@ crates/cascade-app/             GPUI desktop app
   main.rs                       window + dark theme
   app.rs                        shared state, header, polling, toasts, modals
   board.rs                      six columns, cards, drag & drop
-  dag_view.rs                   native canvas: bezier edges, pan/zoom, waves
-  drawer.rs                     spec & links, live console, result & files
+  dag_view.rs                   native canvas: routed edges, cards, pan/zoom, waves
+  drawer.rs                     spec & links, live console, result & files (overlay)
   forms.rs                      new ticket / new project / settings
   widgets.rs                    design system (tokens, chips, buttons, fields)
 assets/                         icon (SVG/PNG/ICNS)

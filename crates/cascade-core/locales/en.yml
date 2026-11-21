@@ -30,6 +30,7 @@
 "common.delete": "Delete"
 "common.save": "Save"
 "common.unknown": "unknown"
+"dag.click_hint": "Click a ticket to open its inspector as an overlay."
 "dag.cycle_title": "Dependency cycle detected — the flow cannot start."
 "dag.done": "done"
 "dag.empty_body": "Create tickets then link them in the inspector (Specification tab)."

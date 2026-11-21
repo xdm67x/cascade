@@ -180,6 +180,10 @@ impl Cascade {
         };
 
         div()
+            .id("drawer")
+            .absolute()
+            .top_0()
+            .right_0()
             .flex()
             .flex_col()
             .w(px(th::DRAWER_WIDTH))
@@ -187,7 +191,9 @@ impl Cascade {
             .h_full()
             .bg(rgb(th::BG))
             .border_l_1()
-            .border_color(rgb(th::BORDER))
+            .border_color(rgb(th::BORDER_STRONG))
+            .shadow_2xl()
+            .occlude()
             .child(head)
             .child(tabs)
             .child(
