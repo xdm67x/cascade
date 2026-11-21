@@ -4,6 +4,8 @@ mod app;
 mod board;
 mod drawer;
 mod forms;
+#[allow(dead_code)] // consommé par l'intégration du drawer (ticket suivant)
+mod markdown_editor;
 mod widgets;
 
 use gpui_kit::component::{Theme, ThemeMode};
