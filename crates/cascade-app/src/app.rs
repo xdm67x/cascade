@@ -8,26 +8,19 @@ use std::time::Duration;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
 use cascade_core::config::{AppPaths, ConfigManager};
 use cascade_core::db::{Database, TicketPatch};
 use cascade_core::i18n;
 use cascade_core::i18n::{t, Language};
-use cascade_core::models::{
-    Edge, FlowState, LogEntry, LogLevel, Project, Role, Stats, Status, Ticket,
-};
+use cascade_core::models::{Edge, FlowState, LogEntry, LogLevel, Project, Stats, Status, Ticket};
 use cascade_core::orchestrator::Orchestrator;
 use cascade_core::theme as th;
 
-use crate::forms::{NewProjectForm, NewTicketForm, SettingsForm};
+use crate::forms::{NewProjectForm, NewTaskForm, NewTicketForm, SettingsForm};
 use crate::widgets::*;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum View {
-    Kanban,
-    Dag,
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
@@ -38,10 +31,12 @@ pub enum DrawerTab {
 
 #[derive(Clone, PartialEq)]
 pub enum Modal {
+    NewTask,
     NewTicket,
     NewProject,
     Settings,
     ConfirmDelete(i64),
+    ConfirmDeleteProject(i64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,33 +53,31 @@ pub struct Toast {
     pub serial: u64,
 }
 
-/// Pan/zoom state of the native DAG canvas.
-#[derive(Clone, Copy)]
-pub struct DagCamera {
-    pub zoom: f32,
-    pub offset: Point<Pixels>,
-    pub dragging: bool,
-    pub fitted: bool,
-    pub drag_start: Point<Pixels>,
-    pub drag_origin: Point<Pixels>,
-    /// Card currently under the pointer, used to light up its edges.
-    pub hover: Option<i64>,
-    /// Pane height chosen by the last fit (small graphs get a small pane).
-    pub height: f32,
+/// Outcome of comparing the spec stored in the database with the drawer's
+/// textarea (see [`spec_sync_decision`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SpecSync {
+    /// `db_spec == snapshot`: nothing to do, even if the user edited the field.
+    InSync,
+    /// The database changed and the field still holds the snapshot: adopt it.
+    Adopt(String),
+    /// The database changed but the user edited the field: keep the edits and
+    /// offer a manual reload.
+    Conflict,
 }
 
-impl Default for DagCamera {
-    fn default() -> Self {
-        DagCamera {
-            zoom: 1.0,
-            offset: Point::default(),
-            dragging: false,
-            fitted: false,
-            drag_start: Point::default(),
-            drag_origin: Point::default(),
-            hover: None,
-            height: 560.0,
-        }
+/// Decides whether the spec textarea must be refreshed from the database.
+///
+/// Pure (no GPUI): `db_spec` is the ticket's spec as loaded from SQLite,
+/// `loaded` is the last value pushed into the textarea, and `current` is what
+/// the textarea holds right now. Local edits are never overwritten.
+fn spec_sync_decision(db_spec: &str, loaded: &str, current: &str) -> SpecSync {
+    if db_spec == loaded {
+        SpecSync::InSync
+    } else if current == loaded {
+        SpecSync::Adopt(db_spec.to_string())
+    } else {
+        SpecSync::Conflict
     }
 }
 
@@ -103,13 +96,15 @@ pub struct Cascade {
     pub signature: String,
     pub flow: FlowState,
 
-    pub view: View,
     pub selected: Option<i64>,
+    /// Column highlighted under the pointer during a drag.
+    pub drag_target: Option<Status>,
+    /// Ticket being dragged, shown in the drop placeholder.
+    pub drag_card: Option<(String, String)>,
     pub tab: DrawerTab,
     pub logs: Vec<LogEntry>,
     pub log_cursor: i64,
 
-    pub dag: DagCamera,
     #[allow(dead_code)]
     pub scroll_board: ScrollHandle,
     pub scroll_console: ScrollHandle,
@@ -122,11 +117,22 @@ pub struct Cascade {
     pub drawer_intent: Entity<TextareaState>,
     pub drawer_spec: Entity<TextareaState>,
     pub drawer_form_ticket: Option<i64>,
+    /// Instantané de la dernière valeur poussée dans `drawer_spec`
+    /// (base de comparaison pour détecter « la base a changé » vs
+    /// « l'utilisateur a édité »).
+    drawer_loaded_spec: String,
+    /// Vrai quand la base contient une spec différente mais que des éditions
+    /// locales empêchent l'auto-remplacement.
+    pub(crate) spec_refresh_pending: bool,
 
+    pub new_task: NewTaskForm,
     pub new_ticket: NewTicketForm,
     pub new_project: NewProjectForm,
     pub settings: SettingsForm,
     settings_loaded: bool,
+
+    /// Switch state of the "delete project" confirmation modal.
+    pub delete_project_worktrees: bool,
 }
 
 impl Cascade {
@@ -151,12 +157,12 @@ impl Cascade {
             stats: Stats::default(),
             signature: String::new(),
             flow: FlowState::default(),
-            view: View::Kanban,
             selected: None,
+            drag_target: None,
+            drag_card: None,
             tab: DrawerTab::Spec,
             logs: Vec::new(),
             log_cursor: 0,
-            dag: DagCamera::default(),
             scroll_board: ScrollHandle::new(),
             scroll_console: ScrollHandle::new(),
             modal: None,
@@ -166,10 +172,14 @@ impl Cascade {
             drawer_intent: cx.new(|cx| TextareaState::new(window, cx)),
             drawer_spec: cx.new(|cx| TextareaState::new(window, cx)),
             drawer_form_ticket: None,
+            drawer_loaded_spec: String::new(),
+            spec_refresh_pending: false,
+            new_task: NewTaskForm::new(window, cx),
             new_ticket: NewTicketForm::new(window, cx),
             new_project: NewProjectForm::new(window, cx),
             settings: SettingsForm::new(window, cx),
             settings_loaded: false,
+            delete_project_worktrees: false,
         };
         app.reload();
         app.apply_debug_view();
@@ -177,21 +187,16 @@ impl Cascade {
         app
     }
 
-    /// Open a view without clicking around: `CASCADE_DEBUG_VIEW=dag`,
-    /// `dag-drawer`, `drawer`, `console`, `result`, `new-ticket`,
-    /// `new-project`, `settings`. Used for design review and screenshot
-    /// harnesses.
+    /// Open a modal or the drawer without clicking around:
+    /// `CASCADE_DEBUG_VIEW=drawer`, `console`, `result`, `new-task`,
+    /// `new-ticket`, `new-project`, `settings`. Used for design review and
+    /// screenshot harnesses.
     fn apply_debug_view(&mut self) {
         let Ok(view) = std::env::var("CASCADE_DEBUG_VIEW") else {
             return;
         };
         let first = self.tickets.first().map(|ticket| ticket.id);
         match view.as_str() {
-            "dag" => self.view = View::Dag,
-            "dag-drawer" => {
-                self.view = View::Dag;
-                self.selected = first;
-            }
             "drawer" => self.selected = first,
             "console" => {
                 self.selected = first;
@@ -201,6 +206,7 @@ impl Cascade {
                 self.selected = first;
                 self.tab = DrawerTab::Result;
             }
+            "new-task" => self.modal = Some(Modal::NewTask),
             "new-ticket" => self.modal = Some(Modal::NewTicket),
             "new-project" => self.modal = Some(Modal::NewProject),
             "settings" => self.modal = Some(Modal::Settings),
@@ -311,10 +317,7 @@ impl Cascade {
         };
         if let Ok(entries) = self.db.logs(ticket_id, self.log_cursor, 400) {
             if !entries.is_empty() {
-                self.log_cursor = entries
-                    .last()
-                    .map(|entry| entry.id)
-                    .unwrap_or(self.log_cursor);
+                self.log_cursor = entries.last().map(|entry| entry.id).unwrap_or(0);
                 self.logs.extend(entries);
                 if self.logs.len() > 1200 {
                     let excess = self.logs.len() - 1200;
@@ -372,13 +375,58 @@ impl Cascade {
     }
 
     fn load_drawer_form(&mut self, ticket_id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.drawer_form_ticket == Some(ticket_id) {
-            return;
-        }
-        self.drawer_form_ticket = Some(ticket_id);
-        let Some(ticket) = self.ticket(ticket_id) else {
+        let Some(ticket) = self.ticket(ticket_id).cloned() else {
             return;
         };
+        if self.drawer_form_ticket != Some(ticket_id) {
+            // Selection changed: full load of the form.
+            self.drawer_form_ticket = Some(ticket_id);
+            let title = ticket.title.clone();
+            let intent = ticket.intent.clone();
+            let spec = ticket.spec.clone();
+            self.drawer_title
+                .update(cx, |state, cx| state.set_value(title, window, cx));
+            self.drawer_intent
+                .update(cx, |state, cx| state.set_value(intent, window, cx));
+            self.drawer_spec
+                .update(cx, |state, cx| state.set_value(spec, window, cx));
+            self.drawer_loaded_spec = ticket.spec;
+            self.spec_refresh_pending = false;
+        } else {
+            // Same ticket: the agent (or any external write) may have stored a
+            // new spec since the last frame.
+            self.sync_drawer_spec(&ticket, window, cx);
+        }
+    }
+
+    /// Refresh the spec textarea when the database holds a newer spec. Called
+    /// from the render path: it needs `&mut Window` for `set_value`, and the
+    /// frame was already scheduled by the poller, so no extra `cx.notify()`.
+    fn sync_drawer_spec(&mut self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.drawer_spec.read(cx).value().to_string();
+        match spec_sync_decision(&ticket.spec, &self.drawer_loaded_spec, &current) {
+            SpecSync::InSync => {
+                self.spec_refresh_pending = false;
+            }
+            SpecSync::Adopt(spec) => {
+                self.drawer_spec
+                    .update(cx, |state, cx| state.set_value(spec.clone(), window, cx));
+                self.drawer_loaded_spec = spec;
+                self.spec_refresh_pending = false;
+            }
+            SpecSync::Conflict => {
+                self.spec_refresh_pending = true;
+            }
+        }
+    }
+
+    /// Push the ticket as stored in the database back into the drawer form,
+    /// discarding local edits (target of the "Reload" button).
+    pub fn reload_drawer_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ticket) = self.selected_ticket().cloned() else {
+            return;
+        };
+        self.drawer_form_ticket = Some(ticket.id);
         let title = ticket.title.clone();
         let intent = ticket.intent.clone();
         let spec = ticket.spec.clone();
@@ -388,6 +436,10 @@ impl Cascade {
             .update(cx, |state, cx| state.set_value(intent, window, cx));
         self.drawer_spec
             .update(cx, |state, cx| state.set_value(spec, window, cx));
+        self.drawer_loaded_spec = ticket.spec;
+        self.spec_refresh_pending = false;
+        let message = t(self.language(), "drawer.form_reloaded", &[]);
+        self.toast(message, ToastKind::Info, cx);
     }
 
     pub fn switch_project(&mut self, project_id: i64, cx: &mut Context<Self>) {
@@ -395,7 +447,6 @@ impl Cascade {
         self.active_project_id = Some(project_id);
         self.selected = None;
         self.drawer_form_ticket = None;
-        self.dag = DagCamera::default();
         self.reload();
         cx.notify();
     }
@@ -406,6 +457,8 @@ impl Cascade {
 
     pub fn move_ticket(&mut self, ticket_id: i64, status: Status, cx: &mut Context<Self>) {
         let language = self.language();
+        self.drag_target = None;
+        self.drag_card = None;
         let Some(ticket) = self.ticket(ticket_id).cloned() else {
             return;
         };
@@ -465,22 +518,107 @@ impl Cascade {
         );
     }
 
+    /// Open the delete-project confirmation, refusing when agents are busy on
+    /// the project (flow running on it, or an individual run on one of its
+    /// tickets).
+    pub fn request_delete_project(&mut self, project_id: i64, cx: &mut Context<Self>) {
+        let language = self.language();
+        let flow = self.orchestrator.snapshot();
+        let busy = self.orchestrator.is_planning()
+            || (flow.running && self.orchestrator.flow_project_id() == Some(project_id))
+            || self.tickets.iter().any(|ticket| {
+                ticket.project_id == Some(project_id) && flow.active.contains(&ticket.id)
+            });
+        if busy {
+            self.toast(
+                t(language, "project.delete_running", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        self.delete_project_worktrees = false;
+        self.open_modal(Modal::ConfirmDeleteProject(project_id), cx);
+    }
+
+    /// Delete the active project after confirmation: tickets, dependencies and
+    /// logs go with it (SQL cascade), worktrees optionally, and the active
+    /// project falls back to the first remaining one.
+    pub fn delete_project(
+        &mut self,
+        project_id: i64,
+        remove_worktrees: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let language = self.language();
+        // Re-check the guard: the flow state may have changed since the modal
+        // was opened.
+        let flow = self.orchestrator.snapshot();
+        let busy = self.orchestrator.is_planning()
+            || (flow.running && self.orchestrator.flow_project_id() == Some(project_id))
+            || self.tickets.iter().any(|ticket| {
+                ticket.project_id == Some(project_id) && flow.active.contains(&ticket.id)
+            });
+        if busy {
+            self.close_modal(cx);
+            self.toast(
+                t(language, "project.delete_running", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        let name = self
+            .db
+            .get_project(project_id)
+            .ok()
+            .flatten()
+            .map(|project| project.name)
+            .unwrap_or_default();
+        match self.db.delete_project(project_id, remove_worktrees) {
+            Ok(true) => {
+                self.selected = None;
+                self.drawer_form_ticket = None;
+                self.reload();
+                self.close_modal(cx);
+                self.toast(
+                    t(language, "project.deleted", &[("name", &name)]),
+                    ToastKind::Positive,
+                    cx,
+                );
+            }
+            Ok(false) => self.close_modal(cx),
+            Err(error) => self.toast(error.to_string(), ToastKind::Negative, cx),
+        }
+    }
+
     pub fn save_ticket(&mut self, cx: &mut Context<Self>) -> bool {
         let language = self.language();
         let Some(ticket_id) = self.selected else {
             return false;
         };
-        let title = self.drawer_title.read(cx).value().to_string();
-        let intent = self.drawer_intent.read(cx).value().to_string();
+        let title = self.drawer_title.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            self.toast(
+                t(language, "state.title_required", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return false;
+        }
         let spec = self.drawer_spec.read(cx).value().to_string();
         let patch = TicketPatch {
-            title: Some(title.trim().to_string()),
-            intent: Some(intent),
-            spec: Some(spec),
+            title: Some(title),
+            intent: Some(self.drawer_intent.read(cx).value().to_string()),
+            spec: Some(spec.clone()),
             ..Default::default()
         };
         match self.db.update_ticket(ticket_id, &patch) {
             Ok(_) => {
+                // The form now mirrors the database: keep the snapshot in step
+                // so the next frames do not flag a spurious refresh.
+                self.drawer_loaded_spec = spec;
+                self.spec_refresh_pending = false;
                 self.reload_board();
                 self.toast(
                     t(language, "drawer.ticket_saved", &[]),
@@ -513,7 +651,7 @@ impl Cascade {
         if !self.save_ticket(cx) {
             return;
         }
-        let _ = self.db.set_status(ticket_id, Status::Ready);
+        let _ = self.db.set_status(ticket_id, Status::Architecture);
         let _ = self.db.add_log(
             ticket_id,
             LogLevel::Success,
@@ -544,21 +682,6 @@ impl Cascade {
             Ok((false, message)) => self.toast(message, ToastKind::Negative, cx),
             Err(error) => self.toast(error.to_string(), ToastKind::Negative, cx),
         }
-    }
-
-    pub fn set_role(&mut self, role: Role, cx: &mut Context<Self>) {
-        let Some(ticket_id) = self.selected else {
-            return;
-        };
-        let _ = self.db.update_ticket(
-            ticket_id,
-            &TicketPatch {
-                agent_role: Some(role),
-                ..Default::default()
-            },
-        );
-        self.reload_board();
-        cx.notify();
     }
 
     pub fn start_flow(&mut self, cx: &mut Context<Self>) {
@@ -608,21 +731,29 @@ impl Cascade {
         cx.notify();
     }
 
-    pub fn generate_spec(&mut self, cx: &mut Context<Self>) {
-        let language = self.language();
-        let Some(ticket_id) = self.selected else {
-            return;
-        };
-        if self.orchestrator.is_active(ticket_id) {
-            self.toast(t(language, "flow.spec_busy", &[]), ToastKind::Warning, cx);
-            return;
-        }
-        self.toast(
-            t(language, "drawer.spec_generating", &[]),
-            ToastKind::Info,
-            cx,
-        );
-        self.orchestrator.spawn_spec(ticket_id);
+    /// Merge the PR of the selected ticket in `Review` on a worker thread
+    /// (git/gh are blocking), then toast the outcome and reload the board.
+    pub fn merge_pr(&mut self, ticket_id: i64, cx: &mut Context<Self>) {
+        let orchestrator = self.orchestrator.clone();
+        cx.spawn(async move |this, cx| {
+            let (ok, message) = cx
+                .background_executor()
+                .spawn(async move { orchestrator.merge_ticket_pr(ticket_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.reload_board();
+                this.toast(
+                    message,
+                    if ok {
+                        ToastKind::Positive
+                    } else {
+                        ToastKind::Warning
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
     }
 
     pub fn accept_work(&mut self, cx: &mut Context<Self>) {
@@ -650,7 +781,7 @@ impl Cascade {
         let Some(ticket_id) = self.selected else {
             return;
         };
-        let _ = self.db.set_status(ticket_id, Status::Ready);
+        let _ = self.db.set_status(ticket_id, Status::Architecture);
         let _ = self.db.add_log(
             ticket_id,
             LogLevel::Warn,
@@ -684,6 +815,8 @@ impl Cascade {
         let language = self.language();
         let flow = self.flow.clone();
         let running = flow.running || flow.stopping;
+        let planning = flow.planning;
+        let busy = running || planning;
         let active_project = self.project().cloned();
         let project_label = active_project
             .as_ref()
@@ -691,9 +824,10 @@ impl Cascade {
             .unwrap_or_else(|| self.tr("header.no_project_hint"));
         let projects: Vec<Project> = self.projects.clone();
         let active_id = self.active_project_id;
-        let view = self.view;
         let message = if flow.message.is_empty() {
-            if running {
+            if planning {
+                self.tr("plan.launched")
+            } else if running {
                 self.tr("header.flow_running")
             } else {
                 self.tr("header.idle")
@@ -724,7 +858,8 @@ impl Cascade {
         .dropdown_menu({
             let projects = projects.clone();
             let view = cx.entity().downgrade();
-            let manage_label = t(Language::Fr, "header.manage_projects", &[]);
+            let manage_label = t(language, "header.manage_projects", &[]);
+            let delete_label = t(language, "project.delete", &[]);
             move |menu, _window, _cx| {
                 let mut menu = menu.min_w(px(260.0));
                 for project in projects.iter() {
@@ -739,6 +874,16 @@ impl Cascade {
                     ));
                 }
                 menu = menu.separator();
+                if let Some(id) = active_id {
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(delete_label.clone()).on_click(
+                        move |_, _window, cx: &mut App| {
+                            let _ = view.update(cx, |this, cx| {
+                                this.request_delete_project(id, cx);
+                            });
+                        },
+                    ));
+                }
                 let view = view.clone();
                 menu.item(PopupMenuItem::new(manage_label.clone()).on_click(
                     move |_, _window, cx: &mut App| {
@@ -761,7 +906,7 @@ impl Cascade {
             .border_color(rgb(th::BORDER))
             .bg(rgb(th::SURFACE))
             .max_w(px(340.0))
-            .child(if running {
+            .child(if busy {
                 dot_pulse()
             } else {
                 dot(th::FAINT, 6.0)
@@ -769,7 +914,7 @@ impl Cascade {
             .child(
                 div()
                     .text_size(px(11.5))
-                    .text_color(if running {
+                    .text_color(if busy {
                         rgb(th::WARNING_TEXT)
                     } else {
                         rgb(th::MUTED)
@@ -777,7 +922,7 @@ impl Cascade {
                     .truncate()
                     .child(message),
             );
-        if running {
+        if busy {
             pill = pill
                 .border_color(rgb(th::WARNING).opacity(0.35))
                 .bg(rgb(th::WARNING).opacity(0.07));
@@ -791,6 +936,14 @@ impl Cascade {
                 cx,
             )
             .on_click(cx.listener(|this, _, _, cx| this.stop_flow(cx)))
+        } else if planning {
+            primary_button(
+                "run-flow",
+                self.tr("plan.launched"),
+                Some(IconName::Sparkles),
+                cx,
+            )
+            .opacity(0.6)
         } else {
             primary_button(
                 "run-flow",
@@ -840,37 +993,6 @@ impl Cascade {
                 ),
             )
             .child(v_divider(26.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(3.0))
-                    .p(px(3.0))
-                    .rounded(px(th::RADIUS_MD))
-                    .bg(rgb(th::SURFACE))
-                    .border_1()
-                    .border_color(rgb(th::BORDER))
-                    .child(
-                        segment(
-                            "view-kanban",
-                            &self.tr("header.kanban"),
-                            view == View::Kanban,
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.view = View::Kanban;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        segment("view-dag", &self.tr("header.dag"), view == View::Dag, cx)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view = View::Dag;
-                                this.dag.fitted = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
             .child(div().flex_1())
             .child(pill)
             .child(run_button)
@@ -883,13 +1005,13 @@ impl Cascade {
             )
             .child(
                 ghost_button(
-                    "new-ticket",
-                    self.tr("header.new_ticket"),
-                    Some(IconName::Plus),
+                    "new-task",
+                    self.tr("header.new_task"),
+                    Some(IconName::Sparkles),
                     cx,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.open_modal(Modal::NewTicket, cx);
+                    this.open_modal(Modal::NewTask, cx);
                 })),
             )
     }
@@ -917,6 +1039,7 @@ impl Cascade {
             self.settings_loaded = true;
         }
         let (title, subtitle, width) = match &modal {
+            Modal::NewTask => (self.tr("task.title"), self.tr("task.subtitle"), 640.0),
             Modal::NewTicket => (self.tr("ticket.title"), self.tr("ticket.subtitle"), 560.0),
             Modal::NewProject => (self.tr("project.title"), self.tr("project.subtitle"), 560.0),
             Modal::Settings => (
@@ -925,8 +1048,12 @@ impl Cascade {
                 640.0,
             ),
             Modal::ConfirmDelete(_) => (self.tr("drawer.delete_title"), String::new(), 430.0),
+            Modal::ConfirmDeleteProject(_) => {
+                (self.tr("project.delete_title"), String::new(), 460.0)
+            }
         };
         let body: AnyElement = match modal {
+            Modal::NewTask => self.new_task_body(cx),
             Modal::NewTicket => self.new_ticket_body(cx),
             Modal::NewProject => self.new_project_body(cx),
             Modal::Settings => self.settings_body(cx),
@@ -941,6 +1068,47 @@ impl Cascade {
                     th::MUTED,
                 )
                 .into_any_element()
+            }
+            Modal::ConfirmDeleteProject(project_id) => {
+                let language = self.language();
+                // The project may have disappeared while the modal was open
+                // (concurrent poll): close silently instead of showing zeros.
+                let Some(project) = self.db.get_project(project_id).ok().flatten() else {
+                    self.close_modal(cx);
+                    return None;
+                };
+                let name = project.name.clone();
+                let key = project.key.clone();
+                let count = project.ticket_count.to_string();
+                let worktrees = self.delete_project_worktrees;
+                let body_text = t(
+                    language,
+                    "project.delete_body",
+                    &[("name", &name), ("key", &key), ("count", &count)],
+                );
+                let hint = t(language, "project.delete_hint", &[("key", &key)]);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(crate::widgets::body(body_text, 12.5, th::MUTED))
+                    .child(
+                        Switch::new("delete-project-worktrees")
+                            .checked(worktrees)
+                            .label(t(language, "project.delete_worktrees", &[]))
+                            .color(rgb(th::ACCENT))
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.delete_project_worktrees = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(th::FAINT))
+                            .child(hint),
+                    )
+                    .into_any_element()
             }
         };
 
@@ -1031,6 +1199,15 @@ impl Cascade {
                     .on_click(cx.listener(|this, _, _, cx| this.close_modal(cx))),
             );
         match modal {
+            Modal::NewTask => footer.child(
+                primary_button(
+                    "modal-start-task",
+                    self.tr("task.submit"),
+                    Some(IconName::Sparkles),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.submit_new_task(window, cx))),
+            ),
             Modal::NewTicket => footer.child(
                 primary_button(
                     "modal-create-ticket",
@@ -1070,6 +1247,21 @@ impl Cascade {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.close_modal(cx);
                         this.delete_ticket(id, cx);
+                    })),
+                )
+            }
+            Modal::ConfirmDeleteProject(project_id) => {
+                let id = *project_id;
+                let remove_worktrees = self.delete_project_worktrees;
+                footer.child(
+                    danger_button(
+                        "modal-delete-project",
+                        t(language, "common.delete", &[]),
+                        Some(IconName::Trash),
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.delete_project(id, remove_worktrees, cx);
                     })),
                 )
             }
@@ -1134,10 +1326,7 @@ impl Render for Cascade {
             self.load_drawer_form(id, window, cx);
         }
         let header = self.header(window, cx);
-        let content: AnyElement = match self.view {
-            View::Kanban => self.board(window, cx).into_any_element(),
-            View::Dag => self.dag_view(window, cx).into_any_element(),
-        };
+        let content: AnyElement = self.board(window, cx);
         let drawer = self.selected.map(|_| self.drawer(window, cx));
         let modal = self.modal_layer(window, cx);
         let toast = self.toast_layer();
@@ -1171,5 +1360,45 @@ impl Render for Cascade {
             root = root.child(toast);
         }
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{spec_sync_decision, SpecSync};
+
+    #[test]
+    fn spec_sync_adopts_db_when_field_is_untouched() {
+        assert_eq!(
+            spec_sync_decision("new", "old", "old"),
+            SpecSync::Adopt("new".to_string())
+        );
+    }
+
+    #[test]
+    fn spec_sync_keeps_local_edits() {
+        assert_eq!(
+            spec_sync_decision("new", "old", "édité"),
+            SpecSync::Conflict
+        );
+    }
+
+    #[test]
+    fn spec_sync_is_noop_when_db_unchanged() {
+        assert_eq!(spec_sync_decision("old", "old", "old"), SpecSync::InSync);
+        assert_eq!(spec_sync_decision("old", "old", "édité"), SpecSync::InSync);
+    }
+
+    #[test]
+    fn spec_sync_handles_empty_specs() {
+        // Empty on both sides: nothing to do.
+        assert_eq!(spec_sync_decision("", "", ""), SpecSync::InSync);
+        // First generation: the field is still empty and untouched.
+        assert_eq!(
+            spec_sync_decision("generated", "", ""),
+            SpecSync::Adopt("generated".to_string())
+        );
+        // Local draft while the database did not change: keep it silently.
+        assert_eq!(spec_sync_decision("", "", "draft"), SpecSync::InSync);
     }
 }

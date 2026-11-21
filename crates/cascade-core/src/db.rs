@@ -15,7 +15,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::config::{expand_tilde, AppConfig, AppPaths, ConfigManager};
 use crate::dag;
 use crate::i18n::{status_label, t, Language};
-use crate::models::{Edge, LogEntry, LogLevel, Project, Role, Stats, Status, Ticket, TicketRef};
+use crate::models::{
+    Edge, LogEntry, LogLevel, PrState, Project, ReviewVerdict, Role, Stats, Status, Ticket,
+    TicketRef,
+};
 use crate::worktrees;
 
 pub type Result<T> = std::result::Result<T, DbError>;
@@ -47,6 +50,12 @@ pub struct TicketPatch {
     pub position: Option<f64>,
     pub worktree_path: Option<String>,
     pub worktree_branch: Option<String>,
+    pub pr_url: Option<String>,
+    pub pr_number: Option<i64>,
+    pub pr_state: Option<PrState>,
+    pub review_verdict: Option<ReviewVerdict>,
+    pub review_notes: Option<String>,
+    pub base_branch: Option<String>,
 }
 
 pub fn now() -> DateTime<Utc> {
@@ -104,6 +113,12 @@ CREATE TABLE IF NOT EXISTS tickets (
     worktree_path TEXT NOT NULL,
     worktree_branch VARCHAR(160) NOT NULL,
     changed_files JSON NOT NULL,
+    pr_url TEXT NOT NULL DEFAULT '',
+    pr_number INTEGER,
+    pr_state VARCHAR(16) NOT NULL DEFAULT 'none',
+    review_verdict VARCHAR(24) NOT NULL DEFAULT 'none',
+    review_notes TEXT NOT NULL DEFAULT '',
+    base_branch TEXT NOT NULL DEFAULT '',
     position FLOAT NOT NULL,
     created_at DATETIME NOT NULL,
     updated_at DATETIME NOT NULL,
@@ -218,12 +233,26 @@ impl Database {
                 ("project_id", "INTEGER"),
                 ("worktree_path", "TEXT DEFAULT ''"),
                 ("worktree_branch", "TEXT DEFAULT ''"),
+                ("pr_url", "TEXT DEFAULT ''"),
+                ("pr_number", "INTEGER"),
+                ("pr_state", "VARCHAR(16) DEFAULT 'none'"),
+                ("review_verdict", "VARCHAR(24) DEFAULT 'none'"),
+                ("review_notes", "TEXT DEFAULT ''"),
+                ("base_branch", "TEXT DEFAULT ''"),
             ];
             for (name, ddl) in additions {
                 if !columns.iter().any(|column| column == name) {
                     conn.execute_batch(&format!("ALTER TABLE tickets ADD COLUMN {name} {ddl}"))?;
                 }
             }
+            // Board migration: the `spec` column is gone and `ready` was renamed
+            // to `architecture`; the derived roles follow.
+            conn.execute_batch(
+                "UPDATE tickets SET status = 'architecture', agent_role = 'architect'
+                   WHERE status IN ('ready', 'spec');
+                 UPDATE tickets SET agent_role = 'implementer' WHERE agent_role = 'coder';
+                 UPDATE tickets SET agent_role = 'architect' WHERE agent_role = 'spec';",
+            )?;
             Ok(())
         })
     }
@@ -232,6 +261,8 @@ impl Database {
     pub fn reset_stale_running(&self) -> Result<usize> {
         let language = self.language();
         let message = t(language, "log.stale_running", &[]);
+        // Bypassing `set_status` must not leave the stale derived role behind.
+        let role = Role::for_status(Status::Architecture).as_str();
         let changed = self.with_conn(|conn| {
             let now = format_timestamp(now());
             let ids: Vec<i64> = {
@@ -241,8 +272,8 @@ impl Database {
             };
             for id in &ids {
                 conn.execute(
-                    "UPDATE tickets SET status = 'ready', updated_at = ?1 WHERE id = ?2",
-                    params![now, id],
+                    "UPDATE tickets SET status = 'architecture', agent_role = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![role, now, id],
                 )?;
                 conn.execute(
                     "INSERT INTO run_logs (ticket_id, level, message, run_id, created_at) VALUES (?1, 'warn', ?2, '', ?3)",
@@ -422,6 +453,24 @@ impl Database {
         Ok(project)
     }
 
+    /// Delete a project and everything attached to it.
+    ///
+    /// The `projects` row is removed; the `ON DELETE CASCADE` foreign keys
+    /// take care of its tickets, their dependencies and their run logs. When
+    /// `remove_worktrees` is set, every worktree registered on the project
+    /// repository is force-removed (`git worktree remove --force` + `prune`),
+    /// whether or not a ticket still references it; the git repository itself
+    /// is **never** modified and the local `cascade/<code>` branches are kept,
+    /// so no ticket work is lost.
+    ///
+    /// After the worktrees are gone, the default worktree base folder
+    /// (`~/.cascade/worktrees/<key>`) is pruned when it is empty and lives
+    /// under the Cascade home; a custom `worktree_root` pointing anywhere else
+    /// is never touched. Failures of the filesystem cleanup are silent: the
+    /// deletion itself is what matters and the poller reconciles the UI.
+    ///
+    /// Returns `true` when the project existed and was deleted, `false` when
+    /// it was already gone.
     pub fn delete_project(&self, project_id: i64, remove_worktrees: bool) -> Result<bool> {
         let Some(project) = self.get_project(project_id)? else {
             return Ok(false);
@@ -433,6 +482,16 @@ impl Database {
         })?;
         if remove_worktrees {
             let language = self.language();
+            // Every worktree registered on the repository goes, whether or not
+            // a ticket still references it (checkouts can outlive their
+            // ticket). `remove_worktree` only ever touches paths git itself
+            // registers on *this* repository, so nothing else can be harmed.
+            for info in worktrees::list_worktrees(&project) {
+                let _ = worktrees::remove_worktree(&project, &info.path, language);
+            }
+            // Stale ticket paths (folder already gone, or no longer
+            // registered) are handled too: `remove_worktree` prunes or
+            // refuses silently.
             for ticket in tickets {
                 if !ticket.worktree_path.is_empty() {
                     let _ = worktrees::remove_worktree(
@@ -442,6 +501,7 @@ impl Database {
                     );
                 }
             }
+            self.prune_worktree_base(&project);
         }
         if self.config.get().active_project_id == Some(project_id) {
             let remaining = self.list_projects()?;
@@ -449,6 +509,31 @@ impl Database {
                 .update(|config| config.active_project_id = remaining.first().map(|p| p.id));
         }
         Ok(true)
+    }
+
+    /// Best-effort removal of the project's default worktree base folder.
+    ///
+    /// Only an **empty** directory located under `paths.worktrees()` may be
+    /// removed (paths are compared canonicalised); a custom `worktree_root`
+    /// defined on the project is never touched, wherever it points.
+    fn prune_worktree_base(&self, project: &Project) {
+        if !project.worktree_root.trim().is_empty() {
+            return;
+        }
+        let base = worktrees::worktree_base(project, &self.paths);
+        let floor = self.paths.worktrees();
+        let (Ok(base), Ok(floor)) = (base.canonicalize(), floor.canonicalize()) else {
+            return;
+        };
+        if !base.starts_with(&floor) || base == floor {
+            return;
+        }
+        let is_empty = std::fs::read_dir(&base)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = std::fs::remove_dir(&base);
+        }
     }
 
     // ------------------------------------------------------------------ //
@@ -631,7 +716,6 @@ impl Database {
         project_id: Option<i64>,
         title: &str,
         intent: &str,
-        role: Role,
         status: Status,
         spec: &str,
     ) -> Result<Ticket> {
@@ -647,6 +731,9 @@ impl Database {
             return Err(DbError::message(t(language, "error.project_missing", &[])));
         };
         let title = title.trim();
+        // `agent_role` is a derived column: it always follows the column the
+        // ticket lands in, never a user choice.
+        let role = Role::for_status(status).as_str();
         let ticket_id = self.with_conn(|conn| {
             let code = self.next_code(conn, &project)?;
             let count: i64 = conn.query_row(
@@ -666,7 +753,7 @@ impl Database {
                     intent,
                     spec,
                     status.as_str(),
-                    role.as_str(),
+                    role,
                     (count as f64) * 1000.0,
                     now
                 ],
@@ -704,9 +791,27 @@ impl Database {
             push!(patch.summary.clone(), "summary");
             push!(patch.worktree_path.clone(), "worktree_path");
             push!(patch.worktree_branch.clone(), "worktree_branch");
+            push!(patch.pr_url.clone(), "pr_url");
+            push!(patch.pr_number, "pr_number");
+            push!(patch.review_notes.clone(), "review_notes");
+            push!(patch.base_branch.clone(), "base_branch");
+            if let Some(state) = patch.pr_state {
+                assignments.push("pr_state = ?".to_string());
+                values.push(Box::new(state.as_str().to_string()));
+            }
+            if let Some(verdict) = patch.review_verdict {
+                assignments.push("review_verdict = ?".to_string());
+                values.push(Box::new(verdict.as_str().to_string()));
+            }
             if let Some(status) = patch.status {
                 assignments.push("status = ?".to_string());
                 values.push(Box::new(status.as_str().to_string()));
+                // Defensive rule: a status change carries the derived role
+                // unless the caller pins one explicitly (tests, exports).
+                if patch.agent_role.is_none() {
+                    assignments.push("agent_role = ?".to_string());
+                    values.push(Box::new(Role::for_status(status).as_str().to_string()));
+                }
             }
             if let Some(role) = patch.agent_role {
                 assignments.push("agent_role = ?".to_string());
@@ -738,24 +843,28 @@ impl Database {
     pub fn set_status(&self, ticket_id: i64, status: Status) -> Result<Option<Ticket>> {
         self.with_conn(|conn| {
             let now = format_timestamp(now());
+            // Status and agent role move together: every transition rewrites the
+            // derived role so the card always names the agent of its column.
+            let role = Role::for_status(status).as_str();
             match status {
                 Status::Running => {
                     conn.execute(
-                        "UPDATE tickets SET status = ?1, updated_at = ?2,
-                            started_at = COALESCE(started_at, ?2) WHERE id = ?3",
-                        params![status.as_str(), now, ticket_id],
+                        "UPDATE tickets SET status = ?1, agent_role = ?2, updated_at = ?3,
+                            started_at = COALESCE(started_at, ?3) WHERE id = ?4",
+                        params![status.as_str(), role, now, ticket_id],
                     )?;
                 }
                 Status::Done => {
                     conn.execute(
-                        "UPDATE tickets SET status = ?1, updated_at = ?2, finished_at = ?2 WHERE id = ?3",
-                        params![status.as_str(), now, ticket_id],
+                        "UPDATE tickets SET status = ?1, agent_role = ?2, updated_at = ?3,
+                            finished_at = ?3 WHERE id = ?4",
+                        params![status.as_str(), role, now, ticket_id],
                     )?;
                 }
                 _ => {
                     conn.execute(
-                        "UPDATE tickets SET status = ?1, updated_at = ?2 WHERE id = ?3",
-                        params![status.as_str(), now, ticket_id],
+                        "UPDATE tickets SET status = ?1, agent_role = ?2, updated_at = ?3 WHERE id = ?4",
+                        params![status.as_str(), role, now, ticket_id],
                     )?;
                 }
             }
@@ -1101,23 +1210,20 @@ impl Database {
             Some(project.id),
             &t(language, "demo.cache_title", &[]),
             &t(language, "demo.cache_intent", &[]),
-            Role::Coder,
-            Status::Ready,
+            Status::Architecture,
             "",
         )?;
         let tests = self.create_ticket(
             Some(project.id),
             &t(language, "demo.tests_title", &[]),
             &t(language, "demo.tests_intent", &[]),
-            Role::Coder,
-            Status::Ready,
+            Status::Architecture,
             "",
         )?;
         let docs = self.create_ticket(
             Some(project.id),
             &t(language, "demo.docs_title", &[]),
             &t(language, "demo.docs_intent", &[]),
-            Role::Architect,
             Status::Backlog,
             "",
         )?;
@@ -1125,8 +1231,7 @@ impl Database {
             Some(project.id),
             &t(language, "demo.metrics_title", &[]),
             &t(language, "demo.metrics_intent", &[]),
-            Role::Architect,
-            Status::Ready,
+            Status::Architecture,
             "",
         )?;
         let _ = self.set_dependencies(tests.id, &[cache.id]);
@@ -1168,6 +1273,18 @@ fn ticket_from_row(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
         worktree_path: row.get("worktree_path")?,
         worktree_branch: row.get("worktree_branch")?,
         changed_files: serde_json::from_str(&changed_files).unwrap_or_default(),
+        pr_url: row.get("pr_url").unwrap_or_default(),
+        pr_number: row.get("pr_number").unwrap_or(None),
+        pr_state: PrState::parse(
+            &row.get::<_, Option<String>>("pr_state")?
+                .unwrap_or_default(),
+        ),
+        review_verdict: ReviewVerdict::parse(
+            &row.get::<_, Option<String>>("review_verdict")?
+                .unwrap_or_default(),
+        ),
+        review_notes: row.get("review_notes").unwrap_or_default(),
+        base_branch: row.get("base_branch").unwrap_or_default(),
         position: row.get("position")?,
         created_at: parse_timestamp(&row.get::<_, String>("created_at")?).unwrap_or_else(now),
         updated_at: parse_timestamp(&row.get::<_, String>("updated_at")?).unwrap_or_else(now),
@@ -1224,24 +1341,10 @@ mod tests {
         assert!(!project.default_branch.is_empty());
 
         let first = db
-            .create_ticket(
-                Some(project.id),
-                "First",
-                "intent",
-                Role::Coder,
-                Status::Backlog,
-                "",
-            )
+            .create_ticket(Some(project.id), "First", "intent", Status::Backlog, "")
             .unwrap();
         let second = db
-            .create_ticket(
-                Some(project.id),
-                "Second",
-                "",
-                Role::Architect,
-                Status::Ready,
-                "",
-            )
+            .create_ticket(Some(project.id), "Second", "", Status::Architecture, "")
             .unwrap();
         assert_eq!(first.code, "API-1");
         assert_eq!(second.code, "API-2");
@@ -1282,13 +1385,13 @@ mod tests {
             )
             .unwrap();
         let a = db
-            .create_ticket(Some(project.id), "A", "", Role::Coder, Status::Backlog, "")
+            .create_ticket(Some(project.id), "A", "", Status::Backlog, "")
             .unwrap();
         let b = db
-            .create_ticket(Some(project.id), "B", "", Role::Coder, Status::Backlog, "")
+            .create_ticket(Some(project.id), "B", "", Status::Backlog, "")
             .unwrap();
         let foreign = db
-            .create_ticket(Some(other.id), "X", "", Role::Coder, Status::Backlog, "")
+            .create_ticket(Some(other.id), "X", "", Status::Backlog, "")
             .unwrap();
 
         assert!(db.set_dependencies(b.id, &[a.id]).unwrap().0);
@@ -1310,14 +1413,56 @@ mod tests {
             .create_project("P", &dir.display().to_string(), Some("P"), true, "")
             .unwrap();
         let ticket = db
-            .create_ticket(Some(project.id), "T", "", Role::Coder, Status::Ready, "")
+            .create_ticket(Some(project.id), "T", "", Status::Architecture, "")
             .unwrap();
         db.set_status(ticket.id, Status::Running).unwrap();
         assert_eq!(db.reset_stale_running().unwrap(), 1);
-        assert_eq!(
-            db.get_ticket(ticket.id).unwrap().unwrap().status,
-            Status::Ready
-        );
+        let stale = db.get_ticket(ticket.id).unwrap().unwrap();
+        assert_eq!(stale.status, Status::Architecture);
+        // The derived role follows the column it was reset to.
+        assert_eq!(stale.agent_role, Role::Architect);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_ticket_derives_the_role_from_the_initial_status() {
+        let dir = std::env::temp_dir().join(format!("cascade-derive-{}", uuid::Uuid::new_v4()));
+        let db = database();
+        let project = db
+            .create_project("P", &dir.display().to_string(), Some("P"), true, "")
+            .unwrap();
+        let ready = db
+            .create_ticket(Some(project.id), "Ready", "", Status::Architecture, "")
+            .unwrap();
+        let backlog = db
+            .create_ticket(Some(project.id), "Backlog", "", Status::Backlog, "")
+            .unwrap();
+        assert_eq!(ready.agent_role, Role::Architect);
+        assert_eq!(backlog.agent_role, Role::Architect);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn set_status_rewrites_the_derived_role() {
+        let dir = std::env::temp_dir().join(format!("cascade-role-{}", uuid::Uuid::new_v4()));
+        let db = database();
+        let project = db
+            .create_project("P", &dir.display().to_string(), Some("P"), true, "")
+            .unwrap();
+        let ticket = db
+            .create_ticket(Some(project.id), "T", "", Status::Architecture, "")
+            .unwrap();
+        assert_eq!(ticket.agent_role, Role::Architect);
+        let chain = [
+            (Status::Architecture, Role::Architect),
+            (Status::Review, Role::Reviewer),
+            (Status::Running, Role::Implementer),
+        ];
+        for (status, role) in chain {
+            let moved = db.set_status(ticket.id, status).unwrap().unwrap();
+            assert_eq!(moved.status, status);
+            assert_eq!(moved.agent_role, role, "status {}", status.as_str());
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1333,6 +1478,108 @@ mod tests {
         let tickets = db.list_tickets(Some(projects[0].id)).unwrap();
         assert_eq!(tickets.len(), 4);
         assert_eq!(db.stats(Some(projects[0].id)).unwrap().total(), 4);
+        // Seeded roles follow the column each demo ticket lives in.
+        for ticket in &tickets {
+            assert_eq!(
+                ticket.agent_role,
+                Role::for_status(ticket.status),
+                "{} is in {}",
+                ticket.code,
+                ticket.status.as_str()
+            );
+        }
+        assert!(tickets
+            .iter()
+            .any(|ticket| ticket.status == Status::Architecture
+                && ticket.agent_role == Role::Architect));
+        assert!(
+            tickets
+                .iter()
+                .any(|ticket| ticket.status == Status::Backlog
+                    && ticket.agent_role == Role::Architect)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_a_legacy_database_without_pr_columns() {
+        let dir = std::env::temp_dir().join(format!("cascade-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let database_path = dir.join("cascade.db");
+        {
+            // Schema written by the pre-PR build (no pr_*/review_*/base_branch).
+            let conn = Connection::open(&database_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE projects (
+                    id INTEGER PRIMARY KEY, "key" VARCHAR(12) NOT NULL, name VARCHAR(120) NOT NULL,
+                    path TEXT NOT NULL, default_branch VARCHAR(120) NOT NULL,
+                    worktree_root TEXT NOT NULL, description TEXT NOT NULL,
+                    created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+                );
+                CREATE TABLE tickets (
+                    id INTEGER PRIMARY KEY, project_id INTEGER,
+                    code VARCHAR(16) NOT NULL, title VARCHAR(240) NOT NULL,
+                    intent TEXT NOT NULL, spec TEXT NOT NULL,
+                    status VARCHAR(16) NOT NULL, agent_role VARCHAR(16) NOT NULL,
+                    summary TEXT NOT NULL, worktree_path TEXT NOT NULL,
+                    worktree_branch VARCHAR(160) NOT NULL, changed_files JSON NOT NULL,
+                    position FLOAT NOT NULL, created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL, started_at DATETIME, finished_at DATETIME
+                );
+                CREATE TABLE dependencies (
+                    ticket_id INTEGER NOT NULL, depends_on_id INTEGER NOT NULL,
+                    created_at DATETIME NOT NULL,
+                    PRIMARY KEY (ticket_id, depends_on_id)
+                );
+                CREATE TABLE run_logs (
+                    id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL,
+                    level VARCHAR(16) NOT NULL, message TEXT NOT NULL,
+                    run_id VARCHAR(36) NOT NULL, created_at DATETIME NOT NULL
+                );
+                INSERT INTO projects VALUES
+                    (1, 'OLD', 'Old', '/tmp/old', 'main', '', '', '2026-01-01 00:00:00.000000', '2026-01-01 00:00:00.000000');
+                INSERT INTO tickets VALUES
+                    (1, 1, 'OLD-1', 'Legacy ticket', '', '', 'review', 'coder', 'done', '/tmp/wt', 'cascade/old-1',
+                     '["src/lib.rs"]', 0, '2026-01-01 00:00:00.000000', '2026-01-01 00:00:00.000000', NULL, NULL);
+                "#,
+            )
+            .unwrap();
+        }
+
+        let paths = AppPaths { home: dir.clone() };
+        let config = ConfigManager::in_memory(AppConfig {
+            language: Language::En,
+            ..AppConfig::default()
+        });
+        let db = Database::open(paths, config, false).unwrap();
+        let ticket = db.get_ticket(1).unwrap().expect("legacy ticket must open");
+        assert_eq!(ticket.code, "OLD-1");
+        assert_eq!(ticket.pr_state, PrState::None);
+        assert_eq!(ticket.review_verdict, ReviewVerdict::None);
+        assert!(ticket.pr_url.is_empty() && ticket.base_branch.is_empty());
+        assert_eq!(ticket.changed_files, vec!["src/lib.rs".to_string()]);
+
+        // The migrated columns are writable.
+        db.update_ticket(
+            ticket.id,
+            &TicketPatch {
+                pr_url: Some("https://github.com/acme/repo/pull/3".into()),
+                pr_number: Some(3),
+                pr_state: Some(PrState::Open),
+                review_verdict: Some(ReviewVerdict::ChangesRequested),
+                review_notes: Some("add a test".into()),
+                base_branch: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let migrated = db.get_ticket(1).unwrap().unwrap();
+        assert_eq!(migrated.pr_number, Some(3));
+        assert_eq!(migrated.pr_state, PrState::Open);
+        assert_eq!(migrated.review_verdict, ReviewVerdict::ChangesRequested);
+        assert_eq!(migrated.base_branch, "main");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

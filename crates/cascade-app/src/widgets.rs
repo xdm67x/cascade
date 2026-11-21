@@ -133,9 +133,9 @@ pub fn role_chip(role: Role) -> Div {
 
 pub fn icon_for_role(role: Role) -> IconName {
     match role {
-        Role::Spec => IconName::Sparkles,
+        Role::Orchestrator => IconName::Sparkles,
         Role::Architect => IconName::GitFork,
-        Role::Coder => IconName::Terminal,
+        Role::Implementer => IconName::Terminal,
         Role::Reviewer => IconName::CheckCheck,
     }
 }
@@ -317,23 +317,4 @@ pub fn select_field(id: impl Into<ElementId>, label: &str, value: &str, cx: &App
         .label(value.to_string())
         .dropdown_caret(true)
         .tooltip(label.to_string())
-}
-
-/// `Kanban / DAG` segmented switch.
-pub fn segment(id: impl Into<ElementId>, label: &str, active: bool, cx: &App) -> Button {
-    let (bg, fg) = if active {
-        (rgb(th::SURFACE_3), rgb(th::TEXT))
-    } else {
-        (rgb(th::SURFACE).opacity(0.0), rgb(th::MUTED))
-    };
-    Button::new(id)
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(bg.into())
-                .foreground(fg.into())
-                .hover(rgb(th::SURFACE_3).into())
-                .active(rgb(th::SURFACE_3).into()),
-        )
-        .label(label.to_string())
-        .compact()
 }

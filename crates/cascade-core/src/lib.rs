@@ -11,6 +11,7 @@ pub mod db;
 pub mod i18n;
 pub mod models;
 pub mod orchestrator;
+pub mod pull_requests;
 pub mod theme;
 pub mod worktrees;
 

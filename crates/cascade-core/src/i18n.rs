@@ -136,7 +136,7 @@ mod tests {
 
     #[test]
     fn every_status_has_a_label() {
-        for status in ["backlog", "spec", "ready", "running", "review", "done"] {
+        for status in ["backlog", "architecture", "running", "review", "done"] {
             for language in Language::all() {
                 let label = status_label(language, status);
                 assert!(!label.starts_with("status."), "missing label for {status}");

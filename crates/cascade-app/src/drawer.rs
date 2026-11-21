@@ -7,7 +7,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::*;
 
 use cascade_core::i18n::{status_label, t};
-use cascade_core::models::{LogLevel, Role, Status, Ticket};
+use cascade_core::models::{LogLevel, PrState, ReviewVerdict, Status, Ticket};
 use cascade_core::theme as th;
 
 use crate::app::{Cascade, DrawerTab};
@@ -57,10 +57,7 @@ impl Cascade {
         let tab = self.tab;
 
         let mut actions = div().flex().items_center().gap(px(2.0));
-        if matches!(
-            ticket.status,
-            Status::Backlog | Status::Spec | Status::Ready
-        ) {
+        if matches!(ticket.status, Status::Backlog | Status::Architecture) {
             let id = ticket.id;
             actions = actions.child(
                 icon_button("drawer-run", IconName::Play, th::ACCENT_SOFT, cx)
@@ -315,29 +312,12 @@ impl Cascade {
             menu
         });
 
-        let view = cx.entity().downgrade();
-        let current_role = ticket.agent_role;
-        let role_button = select_field(
-            "role-select",
-            &self.tr("drawer.role"),
-            ticket.agent_role.label(),
-            cx,
-        )
-        .w_full()
-        .dropdown_menu(move |menu, _, _cx| {
-            let mut menu = menu.min_w(px(240.0));
-            for role in Role::ALL {
-                let view = view.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(role.label())
-                        .checked(role == current_role)
-                        .on_click(move |_, _window, cx: &mut App| {
-                            let _ = view.update(cx, |this, cx| this.set_role(role, cx));
-                        }),
-                );
-            }
-            menu
-        });
+        // The agent type is derived from the column: read-only, never a choice.
+        let role_note = t(
+            language,
+            "drawer.role_auto",
+            &[("status", &status_label(language, ticket.status.as_str()))],
+        );
 
         let blocked_note = if ticket.blocked() {
             let codes = ticket
@@ -366,6 +346,28 @@ impl Cascade {
             None
         };
 
+        let spec_refresh_note = if self.spec_refresh_pending {
+            Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(px(12.0))
+                            .text_color(rgb(th::WARNING)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(th::WARNING_TEXT))
+                            .child(self.tr("drawer.spec_refresh_hint")),
+                    ),
+            )
+        } else {
+            None
+        };
+
         let title_input = self.drawer_title.clone();
         let intent_input = self.drawer_intent.clone();
         let spec_input = self.drawer_spec.clone();
@@ -388,6 +390,10 @@ impl Cascade {
                     .child(Textarea::new(&spec_input).h_full()),
             );
 
+        if let Some(note) = spec_refresh_note {
+            panel = panel.child(note);
+        }
+
         panel = panel.child(
             div()
                 .flex()
@@ -395,12 +401,15 @@ impl Cascade {
                 .gap(px(8.0))
                 .child(
                     ghost_button(
-                        "generate-spec",
-                        self.tr("drawer.generate"),
-                        Some(IconName::Sparkles),
+                        "reload-form",
+                        self.tr("drawer.reload_form"),
+                        Some(IconName::RefreshCw),
                         cx,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.generate_spec(cx))),
+                    .tooltip(self.tr("drawer.reload_tooltip"))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.reload_drawer_form(window, cx)),
+                    ),
                 )
                 .child(div().flex_1())
                 .child(
@@ -429,8 +438,20 @@ impl Cascade {
                 .child(self.tr("drawer.dep_hint")),
         );
         panel = panel.child(divider());
-        panel = panel.child(section_label(self.tr("drawer.agent")));
-        panel = panel.child(role_button);
+        panel = panel.child(section_label(self.tr("drawer.role")));
+        panel = panel.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(role_chip(ticket.agent_role))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(th::FAINT))
+                        .child(role_note),
+                ),
+        );
         panel = panel.child(
             primary_button(
                 "validate",
@@ -629,6 +650,53 @@ impl Cascade {
             }
         }
 
+        if ticket.pr_state != PrState::None || ticket.review_verdict != ReviewVerdict::None {
+            panel = panel.child(section_label(self.tr("drawer.pull_request")));
+            let mut row = div().flex().items_center().gap(px(6.0)).flex_wrap();
+            let (state_key, state_color) = match ticket.pr_state {
+                PrState::Open if ticket.pr_url.trim().is_empty() => ("pr.local", th::WARNING_TEXT),
+                PrState::Open => ("pr.open", th::ACCENT_SOFT),
+                PrState::Merged => ("pr.merged", th::SUCCESS_TEXT),
+                PrState::Closed => ("pr.closed", th::DANGER_TEXT),
+                PrState::None => ("pr.none", th::MUTED),
+            };
+            row = row.child(chip(self.tr(state_key), state_color, th::SURFACE_3));
+            if ticket.review_verdict != ReviewVerdict::None {
+                let (verdict_key, verdict_color) = match ticket.review_verdict {
+                    ReviewVerdict::Approved => ("review.approved", th::SUCCESS_TEXT),
+                    ReviewVerdict::ChangesRequested => {
+                        ("review.changes_requested", th::WARNING_TEXT)
+                    }
+                    ReviewVerdict::None => ("pr.none", th::MUTED),
+                };
+                row = row.child(chip(self.tr(verdict_key), verdict_color, th::SURFACE_3));
+            }
+            panel = panel.child(row);
+            if !ticket.pr_url.trim().is_empty() {
+                panel = panel.child(
+                    div()
+                        .font_family(th::FONT_MONO)
+                        .text_size(px(11.0))
+                        .text_color(rgb(th::ACCENT_SOFT))
+                        .child(ticket.pr_url.clone()),
+                );
+            }
+            if !ticket.review_notes.trim().is_empty() {
+                panel = panel.child(section_label(self.tr("drawer.review_notes")));
+                panel = panel.child(
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(9.0))
+                        .bg(rgb(th::SURFACE))
+                        .border_1()
+                        .border_color(rgb(th::BORDER))
+                        .text_size(px(12.0))
+                        .text_color(rgb(th::TEXT_SOFT))
+                        .child(ticket.review_notes.clone()),
+                );
+            }
+        }
+
         if !ticket.summary.trim().is_empty() {
             panel = panel.child(section_label(self.tr("drawer.summary")));
             panel = panel.child(
@@ -695,21 +763,29 @@ impl Cascade {
         }
 
         if ticket.status == Status::Review {
+            let id = ticket.id;
+            let primary = if ticket.pr_state == PrState::Open {
+                primary_button(
+                    "merge-pr",
+                    self.tr("drawer.merge_pr"),
+                    Some(IconName::GitMerge),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.merge_pr(id, cx)))
+            } else {
+                primary_button(
+                    "accept-work",
+                    self.tr("drawer.validate_work"),
+                    Some(IconName::CheckCheck),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.accept_work(cx)))
+            };
             panel = panel.child(
                 div()
                     .flex()
                     .gap(px(8.0))
-                    .child(
-                        div().flex_1().child(
-                            primary_button(
-                                "accept-work",
-                                self.tr("drawer.validate_work"),
-                                Some(IconName::CheckCheck),
-                                cx,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.accept_work(cx))),
-                        ),
-                    )
+                    .child(div().flex_1().child(primary))
                     .child(
                         ghost_button(
                             "reject-work",

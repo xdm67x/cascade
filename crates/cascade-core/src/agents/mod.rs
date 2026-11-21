@@ -5,7 +5,8 @@
 //! they emit log lines through a callback, never touch the UI, and return an
 //! [`AgentResult`] persisted by the caller.
 
-pub mod llm;
+pub mod harness;
+pub mod planner;
 pub mod tools;
 
 use std::path::Path;
@@ -14,9 +15,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AppConfig;
 use crate::i18n::{t, Language};
-use crate::models::Role;
+use crate::models::{ReviewVerdict, Role};
 
-pub use tools::{AgentContext, ParentContext, WorkspaceTools};
+pub use tools::{file_tree, AgentContext, ParentContext};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AgentResult {
@@ -50,6 +51,10 @@ impl AgentResult {
 pub type Emit<'a> = &'a dyn Fn(&str, &str);
 
 /// Run one agent for a ticket. `emit` receives the live console lines.
+///
+/// Two execution paths: the deterministic Dry-Run simulation (forced
+/// explicitly or when no harness is installed), and the external harness CLI
+/// (Claude Code, Hermes, Pi, OpenCode, custom).
 pub fn run_agent(
     role: Role,
     config: &AppConfig,
@@ -69,12 +74,12 @@ pub fn run_agent(
     }
     let result = if config.effective_dry_run() {
         match role {
-            Role::Spec => dry_spec(config, context, emit),
             Role::Reviewer => dry_review(context, emit),
-            Role::Coder | Role::Architect => dry_dev(role, config, context, emit),
+            Role::Orchestrator => dry_orchestrator(context, emit),
+            Role::Architect | Role::Implementer => dry_dev(role, context, emit),
         }
     } else {
-        llm::run_with_llm(role, config, context, emit)
+        harness_agent(role, config, context, emit)
     };
     let mut files = result.changed_files.clone();
     files.sort();
@@ -85,23 +90,37 @@ pub fn run_agent(
     }
 }
 
-/// Generate a spec without executing the ticket (dry-run or LLM).
-pub fn run_spec(config: &AppConfig, context: &AgentContext, emit: Emit<'_>) -> AgentResult {
-    if !context.workspace.exists() {
-        emit(
-            "error",
-            &t(
-                context.language,
-                "agent.workspace_missing",
-                &[("path", &context.workspace.display().to_string())],
-            ),
+/// Delegate the run to the configured coding-agent CLI.
+fn harness_agent(
+    role: Role,
+    config: &AppConfig,
+    context: &AgentContext,
+    emit: Emit<'_>,
+) -> AgentResult {
+    let prompt = format!(
+        "{}\n\n{}",
+        system_prompt(role),
+        initial_prompt(role, context)
+    );
+    let run = harness::run_prompt(
+        config,
+        &context.workspace,
+        &prompt,
+        harness::HarnessMode::Execute,
+        context.language,
+        emit,
+    );
+    if !run.ok {
+        return AgentResult::failed(
+            run.error
+                .unwrap_or_else(|| t(context.language, "harness.failed_short", &[])),
         );
-        return AgentResult::failed(t(context.language, "agent.workspace_error", &[]));
     }
-    if config.effective_dry_run() {
-        dry_spec(config, context, emit)
-    } else {
-        llm::run_with_llm(Role::Spec, config, context, emit)
+    AgentResult {
+        success: true,
+        summary: extract_summary(&run.output),
+        changed_files: harness::changed_files(&context.workspace),
+        error: None,
     }
 }
 
@@ -395,7 +414,7 @@ fn collect_files(
     }
 }
 
-fn detect_stack(root: &Path, language: Language) -> String {
+pub(crate) fn detect_stack(root: &Path, language: Language) -> String {
     let markers: [(&str, &str); 7] = [
         ("pyproject.toml", "Python (pyproject/uv)"),
         ("requirements.txt", "Python (pip)"),
@@ -443,170 +462,11 @@ fn detect_stack(root: &Path, language: Language) -> String {
     }
 }
 
-fn compose_spec(
-    context: &AgentContext,
-    stack: &str,
-    files: &[(String, String, String)],
-    tree: &str,
-) -> String {
-    let language = context.language;
-    let intent = if context.intent.trim().is_empty() {
-        context.title.clone()
-    } else {
-        context.intent.trim().to_string()
-    };
-    let mut parent_block = String::new();
-    if !context.parents.is_empty() {
-        parent_block.push_str(&format!("\n## {}\n", t(language, "spec.parents", &[])));
-        for parent in &context.parents {
-            let files = if parent.changed_files.is_empty() {
-                "—".to_string()
-            } else {
-                parent.changed_files.join(", ")
-            };
-            parent_block.push_str(&format!(
-                "- **{}** — {} ({})\n",
-                parent.code,
-                parent.title,
-                t(language, "tool.prompt_parent_files", &[("files", &files)])
-            ));
-        }
-    }
-    let steps = (1..=5).map(|index| {
-        t(
-            language,
-            &format!("spec.plan_{index}"),
-            &[("intent", &intent.to_lowercase())],
-        )
-    });
-    let plan_block = steps
-        .enumerate()
-        .map(|(index, step)| format!("{}. {step}", index + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let acceptance = (1..=5).map(|index| {
-        t(
-            language,
-            &format!("spec.acceptance_{index}"),
-            &[("title", &context.title)],
-        )
-    });
-    let acceptance_block = acceptance
-        .map(|item| format!("- [ ] {item}"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let files_table = files
-        .iter()
-        .map(|(path, action, detail)| {
-            format!(
-                "| `{path}` | {} | {detail} |",
-                t(language, &format!("spec.action_{action}"), &[])
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let tree_excerpt = tree.lines().take(40).collect::<Vec<_>>().join("\n");
-    let footer = t(
-        language,
-        "spec.footer",
-        &[("date", &chrono::Local::now().date_naive().to_string())],
-    );
-    format!(
-        "# {title}\n\n## {context_heading}\n- {workspace_label}: `{workspace}`\n- {stack_label}: {stack}\n\
-- {ticket_label}: {code} · {agent_label} `{role}`\n- {intent_label}: {intent}\n{parent_block}\n\n\
-{excerpt_label}\n\n```text\n{tree_excerpt}\n```\n\n## {plan_heading}\n{plan_block}\n\n\
-## {targets_heading}\n| {table_file} | {table_action} | {table_detail} |\n| --- | --- | --- |\n\
-{files_table}\n\n## {acceptance_heading}\n{acceptance_block}\n\n---\n\n{footer}\n",
-        title = context.title,
-        context_heading = t(language, "spec.context", &[]),
-        workspace_label = t(language, "spec.workspace", &[]),
-        workspace = context.workspace.display(),
-        stack_label = t(language, "spec.stack", &[]),
-        ticket_label = t(language, "spec.ticket", &[]),
-        code = context.ticket_code,
-        agent_label = t(language, "spec.agent", &[]),
-        role = context.agent_role,
-        intent_label = t(language, "spec.intent", &[]),
-        excerpt_label = t(language, "spec.excerpt", &[]),
-        plan_heading = t(language, "spec.plan", &[]),
-        targets_heading = t(language, "spec.targets", &[]),
-        table_file = t(language, "spec.table_file", &[]),
-        table_action = t(language, "spec.table_action", &[]),
-        table_detail = t(language, "spec.table_detail", &[]),
-        acceptance_heading = t(language, "spec.acceptance", &[]),
-    )
-}
-
-fn dry_spec(config: &AppConfig, context: &AgentContext, emit: Emit<'_>) -> AgentResult {
-    let language = context.language;
-    let root = &context.workspace;
-    emit(
-        "thinking",
-        &t(
-            language,
-            "spec.dry_thinking",
-            &[("path", &root.display().to_string())],
-        ),
-    );
-    beat(400);
-    let tools = WorkspaceTools::new(root, config.shell_timeout, language);
-    let tree = tools.file_tree(90);
-    emit("tool", "→ list_files(\".\", depth=3)");
-    emit("tool", &shorten(&tree, 900));
-    beat(300);
-
-    let stack = detect_stack(root, language);
-    emit(
-        "thinking",
-        &t(language, "spec.dry_stack", &[("stack", &stack)]),
-    );
-    for candidate in ["README.md", "pyproject.toml", "package.json"] {
-        let path = root.join(candidate);
-        if path.is_file() {
-            emit(
-                "tool",
-                &t(language, "spec.dry_reading", &[("path", candidate)]),
-            );
-            let head = std::fs::read_to_string(&path)
-                .map(|text| text.chars().take(900).collect::<String>())
-                .unwrap_or_else(|_| t(language, "common.unknown", &[]));
-            emit("tool", &shorten(&head, 700));
-            beat(200);
-            break;
-        }
-    }
-
-    let files = target_files(context, root);
-    let spec = compose_spec(context, &stack, &files, &tree);
-    emit("step", &t(language, "spec.dry_writing", &[]));
-    for key in ["context", "plan", "targets", "acceptance"] {
-        beat(250);
-        emit(
-            "info",
-            &t(
-                language,
-                "spec.dry_section",
-                &[("section", &t(language, &format!("spec.{key}"), &[]))],
-            ),
-        );
-    }
-    emit(
-        "success",
-        &t(
-            language,
-            "spec.dry_generated",
-            &[("count", &spec.chars().count().to_string())],
-        ),
-    );
-    AgentResult::ok(spec)
-}
-
-fn dry_dev(role: Role, config: &AppConfig, context: &AgentContext, emit: Emit<'_>) -> AgentResult {
+fn dry_dev(role: Role, context: &AgentContext, emit: Emit<'_>) -> AgentResult {
     let language = context.language;
     emit("thinking", &t(language, "dev.dry_thinking", &[]));
     beat(300);
-    let tools = WorkspaceTools::new(&context.workspace, config.shell_timeout, language);
-    let tree = tools.file_tree(60);
+    let tree = file_tree(&context.workspace, language, 60);
     emit("tool", "→ list_files(\".\", depth=2)");
     emit("tool", &shorten(&tree, 420));
 
@@ -687,12 +547,26 @@ fn dry_dev(role: Role, config: &AppConfig, context: &AgentContext, emit: Emit<'_
 fn dry_review(context: &AgentContext, emit: Emit<'_>) -> AgentResult {
     let language = context.language;
     emit("thinking", &t(language, "review.dry_thinking", &[]));
-    beat(350);
-    let tools = WorkspaceTools::new(&context.workspace, 30, language);
-    emit("tool", &shorten(&tools.file_tree(50), 700));
-    beat(400);
-    emit("info", &t(language, "review.dry_check", &[]));
     beat(300);
+    if !context.diff.trim().is_empty() {
+        emit(
+            "info",
+            &t(
+                language,
+                "review.dry_diff",
+                &[("count", &context.diff.chars().count().to_string())],
+            ),
+        );
+        beat(200);
+    }
+    // Simulated read of the delivered files (the review never writes).
+    for path in context.changed_files.iter().take(6) {
+        emit("tool", &t(language, "review.dry_file", &[("path", path)]));
+        beat(140);
+    }
+    beat(250);
+    emit("info", &t(language, "review.dry_check", &[]));
+    beat(250);
     emit("success", &t(language, "review.dry_done", &[]));
     AgentResult::ok(t(
         language,
@@ -701,40 +575,91 @@ fn dry_review(context: &AgentContext, emit: Emit<'_>) -> AgentResult {
     ))
 }
 
+/// Offline orchestrator: lists the deterministic decomposition it would create.
+fn dry_orchestrator(context: &AgentContext, emit: Emit<'_>) -> AgentResult {
+    let language = context.language;
+    emit("thinking", &t(language, "plan.dry_thinking", &[]));
+    let tickets = planner::dry_plan(
+        &context.workspace,
+        &context.title,
+        &context.intent,
+        language,
+    );
+    emit(
+        "step",
+        &t(
+            language,
+            "plan.dry_planned",
+            &[("count", &tickets.len().to_string())],
+        ),
+    );
+    let mut summary = String::new();
+    for (index, ticket) in tickets.iter().enumerate() {
+        emit(
+            "info",
+            &t(
+                language,
+                "plan.dry_ticket",
+                &[
+                    ("index", &(index + 1).to_string()),
+                    ("title", &ticket.title),
+                    ("deps", &ticket.depends_on.len().to_string()),
+                ],
+            ),
+        );
+        summary.push_str(&format!("{}. {}\n", index + 1, ticket.title));
+    }
+    AgentResult::ok(summary)
+}
+
+/// Read the Reviewer's verdict from its summary.
+///
+/// The prompt asks for an explicit `APPROVED` / `CHANGES REQUESTED` marker; an
+/// ambiguous answer defaults to `ChangesRequested` because merging unreviewed
+/// work is the dangerous failure mode.
+pub fn parse_verdict(summary: &str) -> ReviewVerdict {
+    let lowered = summary.to_lowercase();
+    for marker in [
+        "changes requested",
+        "changes_requested",
+        "changements demandés",
+        "changements demandes",
+        "not approved",
+        "non approuvé",
+        "non approuve",
+    ] {
+        if lowered.contains(marker) {
+            return ReviewVerdict::ChangesRequested;
+        }
+    }
+    for marker in ["approved", "approuvé", "approuve"] {
+        if lowered.contains(marker) {
+            return ReviewVerdict::Approved;
+        }
+    }
+    ReviewVerdict::ChangesRequested
+}
+
 /// System prompt per role (English: it is code, not UI text).
 pub fn system_prompt(role: Role) -> &'static str {
     match role {
-        Role::Spec => {
-            "You are Cascade's **Spec** agent, a senior product/technical engineer.\n\
-Your mission: turn a raw intent into a precise, realistic implementation specification \
-that a developer agent can execute directly.\n\n\
-Required method:\n\
-1. Explore the workspace with `list_files` (depth 3), then read key files \
-(`README.md`, `pyproject.toml`, `package.json`, main entry point) with `read_file`.\n\
-2. Infer the stack, naming conventions and real integration points.\n\
-3. Write the spec in Markdown using the exact section titles given in the user message.\n\n\
-Constraints:\n\
-- Modify NO file (you only have list_files/read_file).\n\
-- Reference real workspace file paths when they exist.\n\
-- Be concrete: signatures, data structures, edge cases, expected tests.\n\
-- End with the complete spec, no surrounding commentary and no wrapping code fence.\n"
+        Role::Orchestrator => {
+            "You are Cascade's **Orchestrator** agent. You decompose one feature brief into a \
+small set of independent Kanban tickets. Separate responsibilities so two tickets never edit \
+the same files, and link a ticket to the earlier tickets it needs through `depends_on`. Every \
+ticket must carry a complete, concrete Markdown specification. You write no code: you plan.\n"
         }
         Role::Architect => {
-            "You are Cascade's **Coder** agent, a senior autonomous developer.\n\
-Implement the provided specification in the current workspace.\n\n\
-Rules:\n\
-- Inspect the repository first (`list_files`, `read_file`) to follow existing conventions.\n\
-- Write complete, typed code; never leave `TODO`, placeholders or pseudo-code.\n\
-- Use `write_file` with the COMPLETE content of the file (no partial patch).\n\
-- Run the relevant tests or build via `run_shell_command` and fix failures.\n\
-- Never leave the workspace and never touch the `.git` folder.\n\
-- End with a block starting exactly with `SUMMARY:` containing: what was done, the \
-created/modified files (relative paths), how it was verified (command + result).\n\n\
-As an architect, favour structure: modules, interfaces, configuration, migrations and \
-architecture documentation. Briefly justify structural decisions.\n"
+            "You are Cascade's **Architect** agent, a senior autonomous engineer.\n\
+Work on the architecture of the ticket in the current workspace: interfaces, module boundaries, \
+configuration, migrations and architecture documentation. Follow the specification exactly, \
+inspect the repository first, write complete files (no placeholders), run the build/tests and \
+fix failures. Never leave the workspace and never touch the `.git` folder. Finish with a block \
+starting exactly with `SUMMARY:` containing what was done, the created/modified files \
+(relative paths) and how it was verified (command + result).\n"
         }
-        Role::Coder => {
-            "You are Cascade's **Coder** agent, a senior autonomous developer.\n\
+        Role::Implementer => {
+            "You are Cascade's **Implementer** agent, a senior autonomous developer.\n\
 Implement the provided specification in the current workspace.\n\n\
 Rules:\n\
 - Inspect the repository first (`list_files`, `read_file`) to follow existing conventions.\n\
@@ -742,14 +667,15 @@ Rules:\n\
 - Use `write_file` with the COMPLETE content of the file (no partial patch).\n\
 - Run the relevant tests or build via `run_shell_command` and fix failures.\n\
 - Never leave the workspace and never touch the `.git` folder.\n\
-- End with a block starting exactly with `SUMMARY:` containing:\n  * what was done,\n  * \
-the created/modified files (relative paths),\n  * how it was verified (command + result).\n"
+- End with a block starting exactly with `SUMMARY:` containing what was done, the \
+created/modified files (relative paths) and how it was verified (command + result).\n"
         }
         Role::Reviewer => {
-            "You are Cascade's **Reviewer** agent. Review the delivered work (workspace files, \
-ticket, spec) as a demanding code review: bugs, edge cases, security, missing tests. \
-You modify nothing. Finish with `SUMMARY:` containing a verdict (APPROVED / CHANGES \
-REQUESTED) and the list of blocking points, if any.\n"
+            "You are Cascade's **Reviewer** agent. Review the delivered work (the PR diff when \
+provided, otherwise the workspace files, the ticket and the spec) as a demanding code review: \
+bugs, edge cases, security, missing tests. You modify nothing. Finish with a `SUMMARY:` block \
+whose first line is exactly `APPROVED` or `CHANGES REQUESTED`, followed by the blocking points, \
+if any.\n"
         }
     }
 }
@@ -758,36 +684,35 @@ REQUESTED) and the list of blocking points, if any.\n"
 pub fn initial_prompt(role: Role, context: &AgentContext) -> String {
     let language = context.language;
     match role {
-        Role::Spec => {
-            let sections = [
-                format!("# {}", context.title),
-                format!("## {}", t(language, "spec.context", &[])),
-                format!("## {}", t(language, "spec.plan", &[])),
-                format!("## {}", t(language, "spec.targets", &[])),
-                format!("## {}", t(language, "spec.acceptance", &[])),
-                "- [ ] ...".to_string(),
-            ]
-            .join("\n");
-            format!(
-                "{}\n\nExplore the workspace, then produce the complete Markdown specification \
-in {} with exactly these sections:\n{}\n\nAnswer with the spec only.",
-                context.prompt_block(),
-                language.name(),
-                sections
-            )
-        }
-        Role::Architect => format!(
-            "{}\n\nDesign and implement the architectural changes, then finish with `SUMMARY:`.",
+        Role::Orchestrator => format!(
+            "{}\n\nDecompose this brief into dependency-linked tickets and answer with the JSON object only.",
             context.prompt_block()
         ),
-        Role::Coder => format!(
+        Role::Architect => format!(
+            "{}\n\nDesign the architectural part of this ticket, then finish with `SUMMARY:`.",
+            context.prompt_block()
+        ),
+        Role::Implementer => format!(
             "{}\n\nImplement this specification now. Verify your work, then finish with `SUMMARY:`.",
             context.prompt_block()
         ),
-        Role::Reviewer => format!(
-            "{}\n\nReview the delivered work and finish with `SUMMARY:`.",
-            context.prompt_block()
-        ),
+        Role::Reviewer => {
+            let mut prompt = format!(
+                "{}\n\nReview the delivered work and finish with `SUMMARY:`.",
+                context.prompt_block()
+            );
+            if !context.pr_url.trim().is_empty() {
+                prompt.push_str(&format!("\n\nPR: {}", context.pr_url.trim()));
+            }
+            if !context.diff.trim().is_empty() {
+                prompt.push_str(&format!(
+                    "\n\n## {}\n```diff\n{}\n```",
+                    t(language, "review.diff_heading", &[]),
+                    context.diff.trim()
+                ));
+            }
+            prompt
+        }
     }
 }
 
@@ -815,17 +740,6 @@ pub fn strip_fence(content: &str) -> String {
     body.trim_end().trim_end_matches("```").trim().to_string()
 }
 
-/// Tool names allowed per role.
-pub fn tool_names(role: Role) -> &'static [&'static str] {
-    match role {
-        Role::Spec => &["list_files", "read_file"],
-        Role::Reviewer => &["list_files", "read_file", "run_shell_command"],
-        Role::Coder | Role::Architect => {
-            &["list_files", "read_file", "write_file", "run_shell_command"]
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -841,7 +755,18 @@ mod tests {
             agent_role: "coder".into(),
             parents: Vec::new(),
             changed_files: Vec::new(),
+            diff: String::new(),
+            pr_url: String::new(),
+            review_notes: String::new(),
             language: Language::Fr,
+        }
+    }
+
+    /// Explicit Dry-Run: a unit test must never execute an installed CLI.
+    fn dry_config() -> AppConfig {
+        AppConfig {
+            dry_run: true,
+            ..AppConfig::default()
         }
     }
 
@@ -854,21 +779,24 @@ mod tests {
     }
 
     #[test]
-    fn dry_spec_mentions_workspace_and_targets() {
+    fn dry_orchestrator_lists_a_dependency_linked_plan() {
         let root = demo_workspace();
-        let config = AppConfig::default();
-        let result = run_spec(&config, &context(&root), &|_, _| {});
+        let result = run_agent(
+            Role::Orchestrator,
+            &dry_config(),
+            &context(&root),
+            &|_, _| {},
+        );
         assert!(result.success);
-        assert!(result.summary.contains("## "));
-        assert!(result.summary.contains("Redis") || result.summary.contains("cache"));
+        assert_eq!(result.summary.lines().count(), 3, "{}", result.summary);
         std::fs::remove_dir_all(root).ok();
     }
 
     #[test]
     fn dry_dev_reports_changed_files() {
         let root = demo_workspace();
-        let config = AppConfig::default();
-        let result = run_agent(Role::Coder, &config, &context(&root), &|_, _| {});
+        let config = dry_config();
+        let result = run_agent(Role::Implementer, &config, &context(&root), &|_, _| {});
         assert!(result.success);
         assert!(!result.changed_files.is_empty());
         assert!(result.summary.contains("DEMO-1"));
@@ -885,6 +813,38 @@ mod tests {
     fn detects_the_stack_from_markers() {
         let root = demo_workspace();
         assert!(detect_stack(&root, Language::En).contains("Python"));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn parse_verdict_reads_the_markers() {
+        assert_eq!(
+            parse_verdict("SUMMARY:\nAPPROVED\n- nothing blocking"),
+            ReviewVerdict::Approved
+        );
+        assert_eq!(
+            parse_verdict("SUMMARY:\nCHANGES REQUESTED\n- missing test"),
+            ReviewVerdict::ChangesRequested
+        );
+        // Ambiguous or unreadable answers must never auto-merge.
+        assert_eq!(
+            parse_verdict("Looks reasonable overall."),
+            ReviewVerdict::ChangesRequested
+        );
+        assert_eq!(parse_verdict(""), ReviewVerdict::ChangesRequested);
+    }
+
+    #[test]
+    fn reviewer_prompt_embeds_the_diff() {
+        let root = demo_workspace();
+        let mut ctx = context(&root);
+        ctx.diff = "diff --git a/src/app.py b/src/app.py".into();
+        let prompt = initial_prompt(Role::Reviewer, &ctx);
+        assert!(prompt.contains("diff --git"));
+        assert!(prompt.contains("DEMO-1"));
+        // No diff: the prompt keeps its historical shape.
+        ctx.diff.clear();
+        assert!(!initial_prompt(Role::Reviewer, &ctx).contains("```diff"));
         std::fs::remove_dir_all(root).ok();
     }
 }

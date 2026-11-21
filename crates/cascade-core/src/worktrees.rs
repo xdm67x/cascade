@@ -182,7 +182,7 @@ pub fn default_branch(path: &Path) -> String {
     "main".to_string()
 }
 
-fn branch_exists(repo: &Path, branch: &str) -> bool {
+pub(crate) fn branch_exists(repo: &Path, branch: &str) -> bool {
     git(
         &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
         repo,

@@ -1,11 +1,17 @@
-//! Kanban board: six status columns, ticket cards and drag & drop.
+//! Kanban board: five status columns, ticket cards and animated drag & drop.
+//!
+//! Tickets are only created in the Backlog: the orchestrator files them there,
+//! and a manual ticket always starts there too. Every other column is a
+//! destination, never a creation point.
+
+use std::time::Duration;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 
 use cascade_core::i18n::{status_label, t};
-use cascade_core::models::{Status, Ticket};
+use cascade_core::models::{PrState, Status, Ticket};
 use cascade_core::theme as th;
 
 use crate::app::Cascade;
@@ -19,38 +25,36 @@ pub struct TicketDrag {
     pub code: String,
 }
 
-/// The floating preview rendered under the pointer during a drag.
+/// The floating card painted under the pointer during a drag.
+///
+/// GPUI repaints this view at the cursor position on every frame, so it
+/// follows the pointer without any manual bookkeeping.
 struct DragPreview {
     code: String,
     title: String,
-    position: Point<Pixels>,
 }
 
 impl Render for DragPreview {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .pl(self.position.x - px(110.0))
-            .pt(self.position.y - px(24.0))
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .w(px(224.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .rounded(px(th::RADIUS_MD))
+            .bg(rgb(th::SURFACE_3))
+            .border_1()
+            .border_color(rgb(th::ACCENT).opacity(0.85))
+            .shadow_2xl()
+            .opacity(0.97)
+            .child(mono(self.code.clone(), 10.5, th::ACCENT_SOFT))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .w(px(220.0))
-                    .px(px(11.0))
-                    .py(px(9.0))
-                    .rounded(px(th::RADIUS_MD))
-                    .bg(rgb(th::SURFACE_3))
-                    .border_1()
-                    .border_color(rgb(th::ACCENT).opacity(0.7))
-                    .shadow_lg()
-                    .child(mono(self.code.clone(), 10.5, th::FAINT))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(rgb(th::TEXT_STRONG))
-                            .child(self.title.clone()),
-                    ),
+                    .text_size(px(12.8))
+                    .text_color(rgb(th::TEXT_STRONG))
+                    .child(self.title.clone()),
             )
     }
 }
@@ -71,6 +75,25 @@ impl Cascade {
             .min_w(px(0.0))
             .h_full()
             .overflow_hidden()
+            // Capture-phase handler: a drag moving over a gap between columns
+            // clears the highlight; column handlers (deeper in the tree) set it
+            // again when the pointer really is over a column.
+            .on_drag_move::<TicketDrag>(cx.listener(|this, _event, _, cx| {
+                if this.drag_target.take().is_some() {
+                    this.drag_card = None;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    // A drag released outside every column leaves no drop event.
+                    if this.drag_target.take().is_some() {
+                        this.drag_card = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .id("board-scroll")
@@ -104,7 +127,7 @@ impl Cascade {
                 t(language, "board.empty_title", &[]),
                 t(language, "board.empty_body", &[]),
                 t(language, "board.empty_cta", &[]),
-                IconName::Plus,
+                IconName::Sparkles,
                 false,
             )
         };
@@ -115,7 +138,7 @@ impl Cascade {
             }))
         } else {
             button.on_click(cx.listener(|this, _, _, cx| {
-                this.open_modal(crate::app::Modal::NewTicket, cx);
+                this.open_modal(crate::app::Modal::NewTask, cx);
             }))
         };
         div()
@@ -165,51 +188,66 @@ impl Cascade {
             .cloned()
             .collect();
         let count = tickets.len();
+        let is_target = self.drag_target == Some(status);
 
-        let body = if tickets.is_empty() {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .px(px(9.0))
-                .py(px(9.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .py(px(18.0))
-                        .px(px(10.0))
-                        .rounded(px(th::RADIUS_MD))
-                        .border_1()
-                        .border_dashed()
-                        .border_color(rgb(th::BORDER))
-                        .text_size(px(11.5))
-                        .text_color(rgb(th::FAINT))
-                        .child(t(language, "board.drop_hint", &[])),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .id(SharedString::from(format!("col-body-{}", status as usize)))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .p(px(9.0))
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .children(
-                    tickets
-                        .iter()
-                        .map(|ticket| self.card(ticket, cx))
-                        .collect::<Vec<_>>(),
-                )
-                .child(self.add_card(status, cx))
-                .into_any_element()
-        };
+        let mut body = div()
+            .id(SharedString::from(format!("col-body-{}", status as usize)))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(9.0))
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll();
 
-        div()
+        if tickets.is_empty() && !is_target {
+            body = body.child(self.empty_hint());
+        }
+        body = body.children(tickets.iter().map(|ticket| self.card(ticket, cx)));
+        if is_target {
+            body = body.child(self.drop_slot(status));
+        }
+        if status == Status::Backlog && !is_target {
+            body = body.child(self.add_card(cx));
+        }
+
+        let mut head = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(13.0))
+            .pt(px(12.0))
+            .pb(px(10.0))
+            .border_b_1()
+            .border_color(rgb(th::BORDER))
+            .child(dot(status.dot(), 7.0))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(status.color()))
+                    .child(status_label(language, status.as_str()).to_uppercase()),
+            )
+            .child(
+                div()
+                    .px(px(7.0))
+                    .py(px(1.0))
+                    .rounded_full()
+                    .bg(rgb(th::SURFACE_3))
+                    .text_size(px(10.5))
+                    .text_color(rgb(th::MUTED))
+                    .child(count.to_string()),
+            )
+            .child(div().flex_1());
+        // Creation is backlog-only.
+        if status == Status::Backlog {
+            head = head.child(
+                icon_button("col-add", IconName::Plus, th::FAINT, cx)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_new_ticket(cx))),
+            );
+        }
+
+        let column = div()
             .flex()
             .flex_col()
             .flex_1()
@@ -218,54 +256,112 @@ impl Cascade {
             .h_full()
             .min_h(px(0.0))
             .rounded(px(th::RADIUS_LG))
-            .bg(rgb(th::SURFACE).opacity(0.55))
+            .bg(if is_target {
+                rgb(th::ACCENT).opacity(0.05)
+            } else {
+                rgb(th::SURFACE).opacity(0.55)
+            })
             .border_1()
-            .border_color(rgb(th::BORDER))
+            .border_color(if is_target {
+                rgb(th::ACCENT).opacity(0.55)
+            } else {
+                rgb(th::BORDER)
+            })
+            .on_drag_move::<TicketDrag>(cx.listener(
+                move |this, event: &DragMoveEvent<TicketDrag>, _, cx| {
+                    let Some(drag) = event.dragged_item().downcast_ref::<TicketDrag>() else {
+                        return;
+                    };
+                    let same_target = this.drag_target == Some(status);
+                    let same_card = this
+                        .drag_card
+                        .as_ref()
+                        .map(|(code, _)| code == &drag.code)
+                        .unwrap_or(false);
+                    if !same_target || !same_card {
+                        this.drag_target = Some(status);
+                        this.drag_card = Some((drag.code.clone(), drag.title.clone()));
+                        cx.notify();
+                    }
+                },
+            ))
             .on_drop(cx.listener(move |this, drag: &TicketDrag, _, cx| {
+                this.drag_target = None;
+                this.drag_card = None;
                 this.move_ticket(drag.id, status, cx);
             }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(13.0))
-                    .pt(px(12.0))
-                    .pb(px(10.0))
-                    .border_b_1()
-                    .border_color(rgb(th::BORDER))
-                    .child(dot(status.dot(), 7.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(status.color()))
-                            .child(status_label(language, status.as_str()).to_uppercase()),
-                    )
-                    .child(
-                        div()
-                            .px(px(7.0))
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(rgb(th::SURFACE_3))
-                            .text_size(px(10.5))
-                            .text_color(rgb(th::MUTED))
-                            .child(count.to_string()),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        icon_button(("col-add", status as usize), IconName::Plus, th::FAINT, cx)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_new_ticket_in(status, cx);
-                            })),
-                    ),
-            )
-            .child(body)
+            .child(head)
+            .child(body);
+
+        // Highlight fades in when the drag enters the column.
+        column.with_animation(
+            SharedString::from(format!("column-{}-{}", status as usize, is_target)),
+            Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+            move |element, delta| {
+                if is_target {
+                    element.border_color(rgb(th::ACCENT).opacity(0.25 + 0.35 * delta))
+                } else {
+                    element
+                }
+            },
+        )
     }
 
-    fn add_card(&mut self, status: Status, cx: &mut Context<Self>) -> impl IntoElement {
+    fn empty_hint(&self) -> impl IntoElement {
+        let language = self.language();
         div()
-            .id(SharedString::from(format!("add-card-{}", status as usize)))
+            .flex()
+            .items_center()
+            .justify_center()
+            .py(px(18.0))
+            .px(px(10.0))
+            .rounded(px(th::RADIUS_MD))
+            .border_1()
+            .border_dashed()
+            .border_color(rgb(th::BORDER))
+            .text_size(px(11.5))
+            .text_color(rgb(th::FAINT))
+            .child(t(language, "board.drop_hint", &[]))
+    }
+
+    /// Ghost slot appended to the hovered column: where the card will land.
+    fn drop_slot(&self, status: Status) -> impl IntoElement {
+        let (code, title) = self
+            .drag_card
+            .clone()
+            .unwrap_or_else(|| (String::new(), String::new()));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .min_w(px(0.0))
+            .w_full()
+            .px(px(11.0))
+            .py(px(10.0))
+            .rounded(px(th::RADIUS_MD))
+            .border_1()
+            .border_dashed()
+            .border_color(rgb(th::ACCENT).opacity(0.65))
+            .bg(rgb(th::ACCENT).opacity(0.07))
+            .child(mono(code, 10.5, th::ACCENT_SOFT))
+            .child(
+                div()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_size(px(12.4))
+                    .text_color(rgb(th::TEXT_SOFT))
+                    .child(title),
+            )
+            .with_animation(
+                SharedString::from(format!("drop-slot-{}", status as usize)),
+                Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                |element, delta| element.opacity(delta).mt(px((1.0 - delta) * 5.0)),
+            )
+    }
+
+    fn add_card(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("add-card-backlog")
             .flex()
             .items_center()
             .justify_center()
@@ -284,9 +380,7 @@ impl Cascade {
                     .text_color(rgb(th::ACCENT_SOFT))
             })
             .child(self.tr("board.add_card"))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.open_new_ticket_in(status, cx);
-            }))
+            .on_click(cx.listener(|this, _, _, cx| this.open_new_ticket(cx)))
     }
 
     fn card(&mut self, ticket: &Ticket, cx: &mut Context<Self>) -> impl IntoElement {
@@ -405,16 +499,57 @@ impl Cascade {
                     .child(ticket.changed_files.len().to_string()),
             );
         }
+        // Pull request badge: open (GitHub or local) / merged / closed.
+        if matches!(ticket.status, Status::Review | Status::Done)
+            && ticket.pr_state != PrState::None
+        {
+            let color = match ticket.pr_state {
+                PrState::Open => th::ACCENT_SOFT,
+                PrState::Merged => th::SUCCESS_TEXT,
+                PrState::Closed => th::DANGER_TEXT,
+                PrState::None => th::FAINT,
+            };
+            meta = meta.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(th::SURFACE_2))
+                    .border_1()
+                    .border_color(rgb(th::BORDER))
+                    .child(
+                        Icon::new(IconName::GitPullRequest)
+                            .size(px(10.0))
+                            .text_color(rgb(color)),
+                    )
+                    .child(div().text_size(px(9.8)).text_color(rgb(color)).child(t(
+                        language,
+                        match ticket.pr_state {
+                            PrState::Merged => "pr.merged",
+                            PrState::Closed => "pr.closed",
+                            _ if ticket.pr_url.trim().is_empty() => "pr.local",
+                            _ => "pr.open",
+                        },
+                        &[],
+                    ))),
+            );
+        }
 
         let drag_payload = TicketDrag {
             id,
             title: ticket.title.clone(),
             code: ticket.code.clone(),
         };
-        let drag_title = ticket.title.clone();
-        let drag_code = ticket.code.clone();
+        let source_dimmed = self
+            .drag_card
+            .as_ref()
+            .map(|(code, _)| code == &ticket.code)
+            .unwrap_or(false);
 
-        let mut card = div()
+        let card = div()
             .id(SharedString::from(format!("card-{id}")))
             .flex()
             .flex_col()
@@ -431,15 +566,10 @@ impl Cascade {
             })
             .cursor_pointer()
             .hover(|style| style.border_color(rgb(0x343B4C)).bg(rgb(th::SURFACE_2)))
-            .on_drag(drag_payload, move |drag: &TicketDrag, position, _, cx| {
+            .on_drag(drag_payload, move |drag: &TicketDrag, _position, _, cx| {
                 let code = drag.code.clone();
                 let title = drag.title.clone();
-                let _ = (&drag_code, &drag_title);
-                cx.new(|_| DragPreview {
-                    code,
-                    title,
-                    position,
-                })
+                cx.new(|_| DragPreview { code, title })
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select(Some(id), window, cx);
@@ -455,14 +585,27 @@ impl Cascade {
             )
             .child(meta);
 
-        if ticket.status == Status::Done {
-            card = card.opacity(0.72);
-        }
-        card
+        let done = ticket.status == Status::Done;
+        // Settle animation: a card that changed column mounts with a new ID and
+        // slides/fades into place. The card being dragged stays dimmed while
+        // its floating copy follows the pointer.
+        card.with_animation(
+            SharedString::from(format!("card-{id}-{}", ticket.status as usize)),
+            Animation::new(Duration::from_millis(220)).with_easing(ease_out_quint()),
+            move |element, delta| {
+                let fade = if source_dimmed {
+                    0.3
+                } else {
+                    0.35 + 0.65 * delta
+                };
+                let opacity = if done { fade * 0.72 } else { fade };
+                element.opacity(opacity).mt(px((1.0 - delta) * 8.0))
+            },
+        )
     }
 
-    pub fn open_new_ticket_in(&mut self, status: Status, cx: &mut Context<Self>) {
-        self.new_ticket.status = status;
+    /// Manual tickets always start in the Backlog.
+    pub fn open_new_ticket(&mut self, cx: &mut Context<Self>) {
         self.open_modal(crate::app::Modal::NewTicket, cx);
     }
 }
