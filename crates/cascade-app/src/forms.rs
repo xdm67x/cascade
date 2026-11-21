@@ -1,13 +1,24 @@
 //! Modal forms: new ticket, new project and settings.
+//!
+//! The Settings dialog is the only surface editing [`AppConfig`]. Besides the
+//! harness and the execution policy it exposes one editable model field per
+//! flow phase. The kit's `Combobox` is delegate-backed — it can only return
+//! items its own list owns — while a model identifier must stay free text (the
+//! harness owns the list of valid names and the value is forwarded verbatim).
+//! Each field therefore composes an [`Input`] with a narrow dropdown trigger
+//! built from [`select_field`], [`DropdownMenu`] and [`PopupMenuItem`]: the
+//! same pieces as the harness and language pickers.
+
+use std::collections::BTreeSet;
 
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
-use cascade_core::config::{AppConfig, Harness};
+use cascade_core::config::{AgentModels, AppConfig, Harness};
 use cascade_core::i18n::{t, Language};
-use cascade_core::models::Status;
+use cascade_core::models::{Role, Status};
 use cascade_core::theme as th;
 
 use crate::app::{Cascade, ToastKind};
@@ -31,10 +42,25 @@ pub struct NewProjectForm {
     pub init_git: bool,
 }
 
+/// Phases whose model can be overridden, in the order of
+/// [`SettingsForm::models`] and of the rows drawn in the dialog.
+///
+/// `Role` doubles as the [`AgentModels`] key (`for_role` / `set`), so neither
+/// the form nor the submit path maps a slot by hand: the array index is the
+/// only positional coupling and it is shared by both sides.
+const MODEL_ROLES: [Role; 4] = [
+    Role::Orchestrator,
+    Role::Architect,
+    Role::Implementer,
+    Role::Reviewer,
+];
+
 pub struct SettingsForm {
     pub language: Language,
     pub harness: Harness,
     pub harness_command: Entity<InputState>,
+    /// Editable model field per [`MODEL_ROLES`] entry, indexed alike.
+    pub models: [Entity<InputState>; 4],
     pub parallel: Entity<InputState>,
     pub dry_run: bool,
     pub auto_validate: bool,
@@ -81,6 +107,12 @@ impl SettingsForm {
             language: config.language,
             harness: config.harness,
             harness_command: cx.new(|cx| InputState::new(window, cx)),
+            models: [
+                cx.new(|cx| InputState::new(window, cx)),
+                cx.new(|cx| InputState::new(window, cx)),
+                cx.new(|cx| InputState::new(window, cx)),
+                cx.new(|cx| InputState::new(window, cx)),
+            ],
             parallel: cx.new(|cx| InputState::new(window, cx).default_value("3")),
             dry_run: config.dry_run,
             auto_validate: config.auto_validate,
@@ -100,6 +132,16 @@ impl SettingsForm {
         self.parallel.update(cx, |state, cx| {
             state.set_value(config.max_parallel.to_string(), window, cx)
         });
+        // One pass for the four phases: the persisted override, or `""` when
+        // the phase falls back to the harness default model.
+        let placeholder = t(config.language, "settings.model_placeholder", &[]);
+        for (role, input) in MODEL_ROLES.iter().zip(self.models.iter()) {
+            let value = config.agent_models.for_role(*role).to_string();
+            input.update(cx, |state, cx| {
+                state.set_value(value, window, cx);
+                state.set_placeholder(placeholder.clone(), window, cx);
+            });
+        }
     }
 }
 
@@ -423,6 +465,107 @@ impl Cascade {
         let harness = self.settings.harness;
         let harness_command = self.settings.harness_command.clone();
 
+        // Model rows. The four fields are cloned into each menu: the menu reads
+        // their live text when it opens, so a value typed without leaving the
+        // dialog is already offered to the other phases and the checked mark
+        // reflects what the field shows right now.
+        let models = self.settings.models.clone();
+        // `Auto` is resolved against the saved config: choosing a model never
+        // rewrites the harness of the session, it only picks the suggestion
+        // list that Auto would run.
+        let suggestion_harness = if harness == Harness::Auto {
+            self.config
+                .get()
+                .resolved_harness()
+                .unwrap_or(Harness::Auto)
+        } else {
+            harness
+        };
+        let suggestions = suggestion_harness.model_suggestions();
+        let model_default = self.tr("settings.model_default");
+        let model_choose = self.tr("settings.model_choose");
+
+        let mut model_rows = Vec::with_capacity(MODEL_ROLES.len());
+        for (index, role) in MODEL_ROLES.into_iter().enumerate() {
+            let input = models[index].clone();
+            let menu_input = input.clone();
+            let phase_label = t(language, role.phase_label_key(), &[]);
+            let default_label = model_default.clone();
+            let fields = models.clone();
+            let view = cx.entity().downgrade();
+
+            let trigger = select_field(model_trigger_id(role), &model_choose, "", cx)
+                .w(px(40.0))
+                .h(px(36.0))
+                // The trigger shows only a caret: the accessible name carries
+                // the phase it belongs to for screen readers.
+                .accessibility_label(format!("{phase_label} — {model_choose}"))
+                .dropdown_menu(move |menu, _, cx| {
+                    let typed: [String; 4] = std::array::from_fn(|slot| {
+                        fields[slot].read(cx).value().trim().to_string()
+                    });
+                    let current = typed[index].clone();
+                    let entries = model_menu_values(suggestions, &typed, index);
+                    let mut menu = menu.min_w(px(260.0));
+
+                    let clear_input = menu_input.clone();
+                    let clear_view = view.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(default_label.clone())
+                            .checked(current.is_empty())
+                            .on_click(move |_, window, cx: &mut App| {
+                                set_model_value(
+                                    &clear_view,
+                                    &clear_input,
+                                    String::new(),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    );
+
+                    for value in &entries {
+                        let pick_input = menu_input.clone();
+                        let pick_view = view.clone();
+                        let pick = value.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(value.clone())
+                                .checked(&current == value)
+                                .on_click(move |_, window, cx: &mut App| {
+                                    set_model_value(
+                                        &pick_view,
+                                        &pick_input,
+                                        pick.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                        );
+                    }
+                    menu
+                });
+
+            model_rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(96.0))
+                            .flex_shrink_0()
+                            .child(section_label(phase_label)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(Input::new(&input).h(px(36.0))),
+                    )
+                    .child(trigger),
+            );
+        }
+
         let view = cx.entity().downgrade();
         let harness_button = select_field(
             "settings-harness",
@@ -501,6 +644,15 @@ impl Cascade {
             .child(section_label(self.tr("settings.harness_command")))
             .child(Input::new(&harness_command).h(px(36.0)))
             .child(divider())
+            .child(section_label(self.tr("settings.models")))
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(th::FAINT))
+                    .child(self.tr("settings.models_hint")),
+            )
+            .children(model_rows)
+            .child(divider())
             .child(section_label(self.tr("settings.execution")))
             .child(div().flex().gap(px(12.0)).child(field_with_label(
                 self.tr("settings.parallel"),
@@ -573,6 +725,17 @@ impl Cascade {
             .value()
             .trim()
             .to_string();
+        let mut agent_models = AgentModels::default();
+        for (index, role) in MODEL_ROLES.into_iter().enumerate() {
+            agent_models.set(
+                role,
+                self.settings.models[index]
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+            );
+        }
         let dry_run = self.settings.dry_run;
         let auto_validate = self.settings.auto_validate;
         let auto_pr = self.settings.auto_pr;
@@ -581,6 +744,7 @@ impl Cascade {
             config.language = language_choice;
             config.harness = harness;
             config.harness_command = harness_command;
+            config.agent_models = agent_models;
             config.max_parallel = parallel;
             config.dry_run = dry_run;
             config.auto_validate = auto_validate;
@@ -601,4 +765,182 @@ fn field_with_label(label: String, state: &Entity<InputState>, _cx: &mut Context
         .gap(px(6.0))
         .child(section_label(label))
         .child(Input::new(state).h(px(36.0)))
+}
+
+/// Stable element id of the dropdown trigger of `role`.
+///
+/// Separate ids keep the four popups anchored on their own row even though
+/// they share one menu builder.
+fn model_trigger_id(role: Role) -> &'static str {
+    match role {
+        Role::Orchestrator => "settings-model-planning",
+        Role::Architect => "settings-model-architecture",
+        Role::Implementer => "settings-model-implementation",
+        Role::Reviewer => "settings-model-review",
+    }
+}
+
+/// Menu values proposed under "Default model" for one phase.
+///
+/// Harness suggestions come first, in the order declared by
+/// [`Harness::model_suggestions`], then the models already typed for the other
+/// phases so they can be reused in one click. Values are trimmed,
+/// deduplicated and never include the edited phase's own text: an empty entry
+/// is the "Default model" item, not a suggestion.
+fn model_menu_values(suggestions: &[&str], current: &[String; 4], index: usize) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut values = Vec::new();
+    let other_phases = current
+        .iter()
+        .enumerate()
+        .filter(|(other, _)| *other != index)
+        .map(|(_, value)| value.as_str());
+    for candidate in suggestions.iter().copied().chain(other_phases) {
+        let candidate = candidate.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        if seen.insert(candidate.to_string()) {
+            values.push(candidate.to_string());
+        }
+    }
+    values
+}
+
+/// Write `value` into one model field and repaint the dialog.
+///
+/// The menu handler only has `&mut App`, so the write goes through the owning
+/// view: the input repaints itself and Cascade re-evaluates the checked marks
+/// of the menu it belongs to. `self.settings.harness` is deliberately left
+/// untouched — picking a model never changes the harness.
+fn set_model_value(
+    view: &WeakEntity<Cascade>,
+    input: &Entity<InputState>,
+    value: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let input = input.clone();
+    let _ = view.update(cx, |_, cx| {
+        input.update(cx, |state, cx| state.set_value(value, window, cx));
+        cx.notify();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    // Only the pure helpers: a glob import of the GPUI prelude makes the
+    // `#[test]` macro expansion hit the crate recursion limit.
+    use super::{model_menu_values, MODEL_ROLES};
+    use cascade_core::config::{AgentModels, AppPaths, ConfigManager, Harness};
+    use cascade_core::models::Role;
+
+    fn typed(values: [&str; 4]) -> [String; 4] {
+        values.map(str::to_string)
+    }
+
+    #[test]
+    fn suggestions_keep_the_harness_order() {
+        let current = typed(["", "", "", ""]);
+        assert_eq!(
+            model_menu_values(Harness::Claude.model_suggestions(), &current, 0),
+            vec!["opus", "sonnet", "haiku"]
+        );
+    }
+
+    #[test]
+    fn other_phase_models_are_reusable_and_deduplicated() {
+        let current = typed(["", "opus", " custom/model ", "opus"]);
+        assert_eq!(
+            model_menu_values(&["opus"], &current, 0),
+            vec!["opus", "custom/model"]
+        );
+    }
+
+    #[test]
+    fn a_phase_never_proposes_its_own_value() {
+        let current = typed(["mine", "", "", ""]);
+        assert!(model_menu_values(&[], &current, 0).is_empty());
+        assert_eq!(
+            model_menu_values(&[], &current, 1),
+            vec!["mine"],
+            "the other phases offer what they already hold"
+        );
+        assert_eq!(
+            model_menu_values(&[], &typed(["", "", "", ""]), 2),
+            Vec::<String>::new(),
+            "empty slots add nothing"
+        );
+    }
+
+    #[test]
+    fn model_roles_follow_the_persisted_slot_order() {
+        let mut models = AgentModels::default();
+        for (index, role) in MODEL_ROLES.into_iter().enumerate() {
+            models.set(role, format!("model-{index}"));
+        }
+        assert_eq!(models.planning, "model-0");
+        assert_eq!(models.architecture, "model-1");
+        assert_eq!(models.implementation, "model-2");
+        assert_eq!(models.review, "model-3");
+    }
+
+    /// The save path: trim each field, store it in its `MODEL_ROLES` slot and
+    /// let `config.json` carry it to the next open of the dialog.
+    #[test]
+    fn models_saved_from_the_dialog_reload_from_config_json() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+        let home = std::env::temp_dir().join(format!(
+            "cascade-forms-models-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default(),
+            SERIAL.fetch_add(1, Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let paths = AppPaths { home: home.clone() };
+        let manager = ConfigManager::load(&paths);
+
+        let typed = ["  opus ", "", "sonnet", " haiku "];
+        manager.update(|config| {
+            config.harness = Harness::Claude;
+            let mut models = AgentModels::default();
+            for (index, role) in MODEL_ROLES.into_iter().enumerate() {
+                models.set(role, typed[index].trim().to_string());
+            }
+            config.agent_models = models;
+        });
+
+        let written = std::fs::read_to_string(paths.config()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let section = json.get("agent_models").expect("agent_models is written");
+        assert_eq!(section["planning"], "opus");
+        assert_eq!(section["architecture"], "");
+        assert_eq!(section["implementation"], "sonnet");
+        assert_eq!(section["review"], "haiku");
+
+        let reloaded = ConfigManager::load(&paths).get();
+        assert_eq!(reloaded.model_for(Role::Orchestrator), Some("opus"));
+        assert_eq!(
+            reloaded.model_for(Role::Architect),
+            None,
+            "an empty field writes no override"
+        );
+        assert_eq!(reloaded.model_for(Role::Implementer), Some("sonnet"));
+        assert_eq!(reloaded.model_for(Role::Reviewer), Some("haiku"));
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn auto_and_custom_harnesses_have_no_suggestion() {
+        for harness in [Harness::Auto, Harness::Custom, Harness::Pi] {
+            assert!(harness.model_suggestions().is_empty(), "{harness:?}");
+        }
+    }
 }

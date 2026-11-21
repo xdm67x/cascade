@@ -52,8 +52,24 @@ models are optional overrides of the harness default:
 An absent, empty or whitespace-only entry means "use the default model of the harness".
 The slots map onto the phase roles (`Role::Orchestrator` → planning, `Role::Architect` →
 architecture, `Role::Implementer` → implementation, `Role::Reviewer` → review); the values
-are forwarded verbatim to the CLI and are never validated against
-`Harness::model_suggestions`.
+are forwarded verbatim to the CLI (as `--model <value>`, or as `{model}` in a custom
+command) and are never validated against `Harness::model_suggestions`.
+
+That whole path — persisted config → `model_for` → command line → real process — is pinned by
+the integration suite `crates/cascade-core/tests/agent_models.rs`: it drives a `Custom` harness
+running `echo`, so it proves the behaviour on a machine where no agent CLI is installed, and it
+also checks that a phase without a model fails with its phase name instead of borrowing another
+phase's model.
+
+The **Settings** dialog edits these overrides directly: one editable field per phase
+(Planning, Architecture, Implementation, Review), each with a narrow dropdown that offers
+"Default model", the suggestions of the selected harness — resolved through
+`AppConfig::resolved_harness()` when the harness is `Auto` — and the values already typed for
+the other phases. The list is a shortcut, not a constraint: any identifier can be typed, and
+picking one never changes the harness. The kit's delegate-backed `Combobox` cannot hold a
+free-text value, so a row is composed from `Input` + a `select_field` trigger + a
+`DropdownMenu` of `PopupMenuItem`s — no new widget file. `MODEL_ROLES` in `forms.rs` is the
+single ordered list shared by the rows, the reload and the save path.
 
 On first launch, a demo project (`~/.cascade/demo-project`, a git repository created
 automatically) and four linked tickets are created so you can try the flow immediately.
@@ -120,13 +136,18 @@ column it sits in. The *Running* column is driven by the flow engine.
 Cascade delegates ticket execution to an existing coding-agent CLI instead of always running its
 own tool loop:
 
-| Harness       | Invocation (non-interactive)                            |
-| ------------- | ------------------------------------------------------- |
-| Claude Code   | `claude -p "<prompt>" --output-format text`             |
-| Hermes Agent  | `hermes -z "<prompt>"`                                  |
-| Pi            | `pi -p "<prompt>" --mode text --no-session`             |
-| OpenCode      | `opencode run "<prompt>"`                               |
-| Custom        | the command in Settings, `{prompt}` substituted         |
+| Harness       | Invocation (non-interactive)                                        |
+| ------------- | ------------------------------------------------------------------- |
+| Claude Code   | `claude -p "<prompt>" --output-format text [--model <model>]`       |
+| Hermes Agent  | `hermes -z "<prompt>" [--yolo] [--model <model>]`                    |
+| Pi            | `pi -p "<prompt>" --mode text --no-session [--model <model>]`        |
+| OpenCode      | `opencode run [--model <model>] "<prompt>"` (flag before the prompt) |
+| Custom        | the command in Settings, `{prompt}` and `{model}` substituted        |
+
+The optional `--model` comes from the **phase** of the run: the planner passes
+`Role::Orchestrator` (planning), each agent its own role (architecture,
+implementation, review). A phase without a model produces exactly the command
+line shown above, and a whitespace-only value counts as no model.
 
 There is **no built-in LLM loop**: Cascade always delegates to an installed agent. When the
 configured harness is missing (or `Auto` finds none), the app switches to a deterministic
@@ -167,6 +188,7 @@ crates/cascade-app/             GPUI desktop app
   board.rs                      five columns, cards, drag & drop
   drawer.rs                     ticket & links, live console, result & files (overlay)
   forms.rs                      new task / new ticket / new project / settings
+                                (harness, editable per-phase model comboboxes, policy)
   widgets.rs                    design system (tokens, chips, buttons, fields)
 assets/                         icon (SVG/PNG/ICNS)
 packaging/Info.plist            bundle metadata
@@ -186,6 +208,23 @@ worker on every exit path, so it lives exactly as long as the run (`stop_flow` i
 durable history stays in `run_logs` and `tickets`, with no schema change and no write transaction
 per log line. The runtime mutex is cloned and released before any SQLite, `git` or `PATH` probe,
 so a slow query can never block a worker.
+
+**Ticket codes are monotone.** `next_ticket_number` (`db.rs`) allocates `KEY-N` from the
+`ticket_sequences` table, keyed by the project **key** and deliberately not linked to
+`projects` by a foreign key: deleting a project must not resurrect numbers whose
+`cascade/<code>` branches still exist in git, so a project recreated with the same key keeps
+counting where the old one stopped. The allocated number is
+`max(persisted counter, highest code in use) + 1`, then bumped past any code that still exists:
+a database written before the table existed is seeded from its own codes, and a hand-imported
+gap is handled. Gaps are allowed (a failed `INSERT` burns its number); reuse never is.
+
+**Deleting a ticket deletes its worktree first.** `delete_ticket` calls
+`worktrees::remove_ticket_worktree` before touching any row, without holding the database
+mutex (a `git worktree remove` must not freeze the poller; the worktree lock serialises it
+against `ensure_worktree`). A git refusal returns `DbError` built from the
+`error.ticket_delete_worktree` catalog entry and leaves the ticket, its dependencies and its
+logs intact, so the UI can show the error and the user can retry. The `cascade/<code>` branch
+always survives, and a ticket without a resolvable project is removed from the database only.
 
 **Translations** live in `crates/cascade-core/locales/{en,fr}.yml` (flat `key: text` maps,
 `{placeholders}` allowed). They are parsed once, at first use, from the bytes embedded in the
@@ -207,13 +246,18 @@ cargo test --workspace
 
 Covered: dependency algorithms (cycles, order, waves, ready/blocked sets), SQLite CRUD and
 multi-project isolation (codes, stats, cross-project dependencies refused, legacy
-`ready`/`spec`/`coder` migration), project deletion (SQL cascade, active-project repointing,
+`ready`/`spec`/`coder` migration), monotone ticket numbering (deleted codes never reissued,
+seeding from existing codes, per-project independence), ticket deletion (worktree removal,
+branch kept, refused git removal rolled back), project deletion (SQL cascade, active-project repointing,
 worktree cleanup, flow tracking), per-ticket worktree creation/reuse, translations (catalog
 parity, interpolation, status labels), agent tools sandboxing, the planner (JSON plan parsing,
 forward dependencies refused, dry-run split and dependency links persisted as backlog tickets),
 harness command construction and shell quoting, live harness ticks (elapsed time, line count,
-files visible before the process exits, empty list on a failing `git status`), dry-run agents, the
-pull request lifecycle (local merge, conflict abort, truncated review diff, verdict parsing),
+files visible before the process exits, empty list on a failing `git status`), the per-phase model
+menu of the Settings dialog (harness order, cross-phase reuse, deduplication, no
+self-suggestion), harness command construction (per-phase `--model` propagation and `{model}`
+quoting) and shell quoting, dry-run agents, the pull request lifecycle (local merge, conflict abort,
+truncated review diff, verdict parsing),
 the in-memory agent board (a running ticket exposed with a growing step counter and its last log,
 project scoping, no ghost card after success or `stop_flow`) and end-to-end dry-run flows
 asserting that tickets reach `Done` in their own worktrees with a reviewed and merged (simulated)
@@ -263,7 +307,11 @@ git tag v0.1.0 && git push origin v0.1.0
   repository with a warning in the console.
 - **Reset**: delete `~/.cascade/cascade.db` (projects and tickets) and optionally
   `~/.cascade/worktrees/` — the config is kept.
-- **Custom harness**: the command is run through `sh -c` with `{prompt}` replaced by the
-  shell-quoted prompt; an empty command is reported as an error in the ticket console.
+- **Custom harness**: the command is run through `sh -c` with `{prompt}` and `{model}`
+  replaced by shell-quoted values (one pass, so a prompt mentioning `{model}` is not
+  expanded twice); an empty command is reported as `harness.no_command`. A template that
+  uses `{model}` while the phase has no model is refused before execution
+  (`harness.model_required`, with the translated phase name); a template without
+  `{model}` simply ignores the configured model.
 - **GPUI build error about `metal`**: make sure the `runtime_shaders` feature of the `gpui`
   crate is enabled (it is, via `gpui-kit`); otherwise the build needs a full Xcode install.
