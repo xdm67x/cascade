@@ -203,6 +203,20 @@ impl Role {
         }
     }
 
+    /// Clé i18n du libellé de la phase jouée par ce rôle.
+    ///
+    /// `as_str()` reste l'identifiant persisté (`orchestrator`, `architect`…) :
+    /// cette méthode ne sert qu'à l'affichage. Les quatre phases d'un flow sont
+    /// donc nommées par `phase.*`, en FR comme en EN.
+    pub fn phase_label_key(self) -> &'static str {
+        match self {
+            Role::Orchestrator => "phase.planning",
+            Role::Architect => "phase.architecture",
+            Role::Implementer => "phase.implementation",
+            Role::Reviewer => "phase.review",
+        }
+    }
+
     pub fn color(self) -> u32 {
         match self {
             Role::Orchestrator => 0xA78BFA,
@@ -419,6 +433,7 @@ pub type Edge = (i64, i64);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn role_is_derived_from_the_status() {
@@ -446,5 +461,20 @@ mod tests {
         assert_eq!(Status::parse("spec"), Some(Status::Architecture));
         assert_eq!(Role::parse("spec"), Some(Role::Architect));
         assert_eq!(Role::parse("coder"), Some(Role::Implementer));
+    }
+
+    #[test]
+    fn every_role_has_a_distinct_phase_key() {
+        let keys: BTreeSet<&str> = Role::ALL.into_iter().map(Role::phase_label_key).collect();
+        assert_eq!(
+            keys.len(),
+            Role::ALL.len(),
+            "each role must map to its own phase key"
+        );
+        assert!(!keys.contains(""), "a phase key cannot be empty");
+        for key in keys {
+            assert!(key.starts_with("phase."), "unexpected key: {key}");
+            assert!(key.len() > "phase.".len(), "empty phase label key: {key}");
+        }
     }
 }
