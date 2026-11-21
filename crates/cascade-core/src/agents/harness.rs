@@ -13,6 +13,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,6 +29,35 @@ pub enum HarnessMode {
     Plan,
     Execute,
 }
+
+/// Live progress of one harness run, reported while the process is alive.
+///
+/// A `HarnessRun` only describes the *outcome* of a run; the UI needs to draw
+/// a card while the CLI is still working. [`run_prompt_observed`] therefore
+/// publishes this small value on a timer: how long the process has been
+/// running, how much it said, and which files it already touched.
+///
+/// Everything here is derived from cheap, non-blocking reads (`Instant`,
+/// an atomic counter, one `git status`), never from the pipes the harness is
+/// still writing to, so observing a run cannot slow it down.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HarnessTick {
+    /// Time since the process was spawned.
+    pub elapsed: Duration,
+    /// Non-empty lines received on stdout and stderr so far.
+    pub lines: usize,
+    /// Files `git status` reports in the workspace at tick time.
+    ///
+    /// Empty when the workspace is not a usable repository (or `git` is
+    /// missing): a tick is a status report, never an error.
+    pub changed_files: Vec<String>,
+}
+
+/// Minimum delay between two [`HarnessTick`] notifications.
+///
+/// 400 ms is fast enough for a live card and slow enough that the `git status`
+/// probe stays negligible compared to the agent run itself.
+pub const TICK_INTERVAL: Duration = Duration::from_millis(400);
 
 pub struct HarnessRun {
     pub ok: bool,
@@ -110,6 +140,10 @@ fn shell_quote(value: &str) -> String {
 /// Output is streamed line by line through `emit` (`info` for stdout, `warn`
 /// for stderr) and also collected for the caller. The process is killed when
 /// `shell_timeout * 5` seconds elapse (bounded to 30 minutes).
+///
+/// Without an observer this is a plain run: [`run_prompt_observed`] with
+/// `None`, kept as the historical entry point so the planner and the tests
+/// never have to know about instrumentation.
 pub fn run_prompt(
     config: &AppConfig,
     workspace: &Path,
@@ -117,6 +151,26 @@ pub fn run_prompt(
     mode: HarnessMode,
     language: Language,
     emit: &dyn Fn(&str, &str),
+) -> HarnessRun {
+    run_prompt_observed(config, workspace, prompt, mode, language, emit, None)
+}
+
+/// Same run, with live progress published to `observe`.
+///
+/// `observe` is called at most every [`TICK_INTERVAL`] while `try_wait` polls
+/// the child, plus once before the function returns — so the caller always
+/// gets a last tick carrying [`changed_files`] of the finished run. The tick
+/// is produced on this thread, between two `try_wait` calls: the pipes keep
+/// being drained by their own readers, so a slow observer cannot deadlock the
+/// child on a full pipe buffer.
+pub fn run_prompt_observed(
+    config: &AppConfig,
+    workspace: &Path,
+    prompt: &str,
+    mode: HarnessMode,
+    language: Language,
+    emit: &dyn Fn(&str, &str),
+    observe: Option<&dyn Fn(&HarnessTick)>,
 ) -> HarnessRun {
     let Some(harness) = selected(config) else {
         let message = t(language, "harness.not_found", &[("harness", "Auto")]);
@@ -163,6 +217,9 @@ pub fn run_prompt(
         .stderr(Stdio::piped())
         .env("CI", "1")
         .env("NO_COLOR", "1");
+    // Declared before the spawn so the elapsed time of the first tick already
+    // includes the CLI startup.
+    let started = Instant::now();
     let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -182,6 +239,9 @@ pub fn run_prompt(
 
     let stdout = Arc::new(Mutex::new(String::new()));
     let stderr = Arc::new(Mutex::new(String::new()));
+    // Counted by the readers instead of re-scanned by every tick: an agent can
+    // produce megabytes of output and a tick must stay O(1).
+    let line_count = Arc::new(AtomicUsize::new(0));
     let readers = [
         (
             child
@@ -203,6 +263,7 @@ pub fn run_prompt(
         let Some(reader) = reader else {
             continue;
         };
+        let counter = line_count.clone();
         handles.push(std::thread::spawn(move || {
             let mut line = String::new();
             let mut reader = reader;
@@ -219,6 +280,7 @@ pub fn run_prompt(
                             sink.push_str(&text);
                             sink.push('\n');
                         }
+                        counter.fetch_add(1, Ordering::Relaxed);
                     }
                 }
             }
@@ -227,10 +289,29 @@ pub fn run_prompt(
 
     let timeout = Duration::from_secs(config.shell_timeout.max(120).saturating_mul(5).min(1_800));
     let deadline = Instant::now() + timeout;
+    // First tick immediately after the spawn: the card appears as soon as the
+    // CLI exists, even if it stays silent for a while.
+    let mut last_tick: Option<Instant> = None;
+    notify_tick(
+        observe,
+        started,
+        workspace,
+        &line_count,
+        &mut last_tick,
+        true,
+    );
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < deadline => {
+                notify_tick(
+                    observe,
+                    started,
+                    workspace,
+                    &line_count,
+                    &mut last_tick,
+                    false,
+                );
                 std::thread::sleep(Duration::from_millis(60));
             }
             Ok(None) => {
@@ -239,6 +320,14 @@ pub fn run_prompt(
                 break None;
             }
             Err(error) => {
+                notify_tick(
+                    observe,
+                    started,
+                    workspace,
+                    &line_count,
+                    &mut last_tick,
+                    true,
+                );
                 let message = t(
                     language,
                     "harness.failed",
@@ -256,6 +345,18 @@ pub fn run_prompt(
     for handle in handles {
         let _ = handle.join();
     }
+    // Last tick once the pipes are drained: it is the authoritative
+    // `changed_files` of the run (the one the orchestrator keeps) and the final
+    // line count. It runs on every exit path below, success, failure or
+    // timeout.
+    notify_tick(
+        observe,
+        started,
+        workspace,
+        &line_count,
+        &mut last_tick,
+        true,
+    );
     let output = stdout.lock().map(|value| value.clone()).unwrap_or_default();
     let diagnostics = stderr.lock().map(|value| value.clone()).unwrap_or_default();
     // Replayed after the readers joined: `emit` is not `Sync`, so it stays on
@@ -336,6 +437,37 @@ pub fn run_prompt(
     }
 }
 
+/// Publish one [`HarnessTick`], rate limited unless `force` is set.
+///
+/// Does nothing when there is no observer, so an uninstrumented run pays
+/// neither the clock read nor the `git status` probe.
+fn notify_tick(
+    observe: Option<&dyn Fn(&HarnessTick)>,
+    started: Instant,
+    workspace: &Path,
+    lines: &AtomicUsize,
+    last: &mut Option<Instant>,
+    force: bool,
+) {
+    let Some(observe) = observe else {
+        return;
+    };
+    let now = Instant::now();
+    if !force {
+        if let Some(previous) = *last {
+            if now.duration_since(previous) < TICK_INTERVAL {
+                return;
+            }
+        }
+    }
+    *last = Some(now);
+    observe(&HarnessTick {
+        elapsed: now.duration_since(started),
+        lines: lines.load(Ordering::Relaxed),
+        changed_files: changed_files(workspace),
+    });
+}
+
 /// Files the harness touched, read from `git status --porcelain` in the
 /// workspace. Kept after the run so results survive the process exiting.
 pub fn changed_files(workspace: &Path) -> Vec<String> {
@@ -392,6 +524,93 @@ mod tests {
         let (_, execute) = command_for(&config, "go", HarnessMode::Execute).unwrap();
         assert!(execute.contains(&"--dangerously-skip-permissions".to_string()));
         assert!(!execute.contains(&"--allowedTools".to_string()));
+    }
+
+    #[test]
+    fn observed_ticks_publish_the_lines_and_files_of_the_running_harness() {
+        let dir = std::env::temp_dir().join(format!("cascade-tick-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // No commit is needed: `git status --porcelain` already reports the
+        // untracked files of a fresh repository.
+        let init = Command::new("git")
+            .args(["init", "--quiet"])
+            .current_dir(&dir)
+            .status();
+        assert!(
+            init.map(|status| status.success()).unwrap_or(false),
+            "git is required to test changed_files"
+        );
+        let config = AppConfig {
+            harness: Harness::Custom,
+            // Writes first, then keeps running: the file must show up in a
+            // tick emitted while the process is still alive.
+            harness_command: "printf 'x' > touched.txt; sleep 0.9; echo 'SUMMARY: tick'".into(),
+            dry_run: false,
+            shell_timeout: 5,
+            ..AppConfig::default()
+        };
+        let ticks = Mutex::new(Vec::new());
+        let run = run_prompt_observed(
+            &config,
+            &dir,
+            "ignored",
+            HarnessMode::Execute,
+            crate::i18n::Language::En,
+            &|_, _| {},
+            Some(&|tick: &HarnessTick| {
+                ticks.lock().expect("tick sink poisoned").push(tick.clone())
+            }),
+        );
+        assert!(run.ok, "harness failed: {:?}", run.error);
+        let ticks = ticks.into_inner().expect("tick sink poisoned");
+        assert!(
+            ticks.len() >= 3,
+            "expected live ticks during the run, got {}",
+            ticks.len()
+        );
+        assert!(
+            ticks
+                .windows(2)
+                .all(|pair| pair[0].elapsed <= pair[1].elapsed),
+            "elapsed time must never go backwards"
+        );
+        for tick in &ticks {
+            assert!(
+                tick.changed_files
+                    .iter()
+                    .all(|path| !path.trim().is_empty()),
+                "blank path in {:?}",
+                tick.changed_files
+            );
+            let mut sorted = tick.changed_files.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted, tick.changed_files, "unsorted or duplicated list");
+        }
+        let with_file = ticks
+            .iter()
+            .filter(|tick| tick.changed_files.contains(&"touched.txt".to_string()))
+            .count();
+        assert!(
+            with_file >= 2,
+            "the file must be visible before the process ends"
+        );
+        let last = ticks.last().unwrap();
+        assert_eq!(last.changed_files, vec!["touched.txt".to_string()]);
+        assert!(
+            last.lines >= 1,
+            "the final tick must count the output lines"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failing_git_probe_yields_an_empty_file_list() {
+        let dir = std::env::temp_dir().join(format!("cascade-nogit-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(changed_files(&dir).is_empty());
+        assert!(changed_files(&dir.join("missing")).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

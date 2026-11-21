@@ -4,18 +4,39 @@
 //! thread, state transitions are persisted in SQLite, and the UI polls
 //! `db.signature()` + `orchestrator.snapshot()`. No UI handle is ever touched
 //! from here, which keeps the agent workers independent from the render loop.
+//!
+//! Two read APIs coexist on purpose:
+//!
+//! * [`Orchestrator::snapshot`] is the coarse flow state (`running`, `active`,
+//!   `message`) that has always driven the header;
+//! * [`Orchestrator::agents`] is the fine-grained board — one card per running
+//!   ticket with its phase, step counter, last log line and changed files.
+//!
+//! The second one is backed by the private `runtime` map, an in-memory map
+//! written by the workers while they run and read by the UI between frames. It
+//! deliberately lives outside SQLite: a step counter that changes several times
+//! per second would otherwise turn every render into a write transaction, and
+//! the schema must stay untouched (the durable history already exists in
+//! `run_logs` and `tickets`). The map is therefore *not* a source of truth for
+//! the board; it is a live overlay that is empty whenever nothing runs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::agent_status::{
+    harness_slots, merge_changed_files, orchestrator_progress, AgentBoard, AgentProgress,
+    AgentState, OrchestratorTask,
+};
+use crate::agents::harness::HarnessTick;
 use crate::agents::{self, planner, AgentContext, AgentResult, ParentContext};
-use crate::config::{AppConfig, ConfigManager};
+use crate::config::{binary_on_path, AppConfig, ConfigManager, Harness};
 use crate::dag;
 use crate::db::{Database, TicketPatch};
 use crate::i18n::{status_label, t, Language};
@@ -23,10 +44,60 @@ use crate::models::{FlowState, LogLevel, PrState, Project, ReviewVerdict, Role, 
 use crate::pull_requests::{self, PublishOutcome};
 use crate::worktrees;
 
+/// Longest excerpt of a log line kept for the agent card.
+///
+/// A harness can print a whole file in one line; the card shows a one-line
+/// preview, so the message is cut on a character boundary (never inside a
+/// UTF-8 sequence) well before the UI has to elide it again.
+const MAX_MESSAGE_CHARS: usize = 400;
+
+/// Live bookkeeping of one ticket run, held in memory only.
+///
+/// One entry per ticket currently executing: created by [`Orchestrator::track_start`]
+/// when a worker starts, updated by the worker at every phase, log line and
+/// harness tick, and removed by [`Orchestrator::track_end`] when the worker
+/// returns. An entry outliving its thread would be a ghost card, so removal
+/// lives in the worker wrapper itself (`launch`), not in a success branch:
+/// stop requests, early returns and panics-free errors all go through it.
+#[derive(Clone, Debug)]
+struct AgentRun {
+    /// Phase named on the card; see [`Orchestrator::track_start`].
+    role: Role,
+    state: AgentState,
+    /// Number of log lines emitted for this run (monotonic).
+    step: u32,
+    last_level: LogLevel,
+    last_message: String,
+    started_at: DateTime<Utc>,
+    /// Harness the run was started with (`None` for a Dry-Run without any
+    /// installed CLI).
+    harness: Option<Harness>,
+    /// Union of every file the harness reported, normalised by
+    /// [`merge_changed_files`].
+    changed_files: Vec<String>,
+    /// Last elapsed time reported by the harness loop. The board takes
+    /// `max(wall clock, this)` so a clock adjustment cannot make a card
+    /// regress, and a run whose process is still starting shows its wall time.
+    elapsed: Duration,
+}
+
+/// Keep at most `limit` characters of `message`.
+///
+/// Character-based (not byte-based) so multi-byte text is never cut in the
+/// middle of a code point, and the result never grows past `limit` chars.
+fn truncate_chars(message: &str, limit: usize) -> String {
+    if message.chars().count() <= limit {
+        return message.to_string();
+    }
+    message.chars().take(limit).collect()
+}
+
 pub struct Orchestrator {
     db: Arc<Database>,
     state: Mutex<FlowState>,
     active: Mutex<BTreeSet<i64>>,
+    /// Live progress overlay for [`Orchestrator::agents`]; empty when idle.
+    runtime: Mutex<BTreeMap<i64, AgentRun>>,
     stop: Arc<AtomicBool>,
     /// True while the orchestrator agent is planning a feature.
     planning: Arc<AtomicBool>,
@@ -41,6 +112,7 @@ impl Orchestrator {
             db,
             state: Mutex::new(FlowState::default()),
             active: Mutex::new(BTreeSet::new()),
+            runtime: Mutex::new(BTreeMap::new()),
             stop: Arc::new(AtomicBool::new(false)),
             planning: Arc::new(AtomicBool::new(false)),
             flow: Mutex::new(None),
@@ -89,6 +161,190 @@ impl Orchestrator {
     fn set_message(&self, message: impl Into<String>) {
         if let Ok(mut state) = self.state.lock() {
             state.message = message.into();
+        }
+    }
+
+    // ------------------------------------------------------------------ //
+    // Live agent board (in-memory instrumentation)
+    // ------------------------------------------------------------------ //
+
+    /// Register the run that is about to start for `ticket`.
+    ///
+    /// Called once by `execute_ticket`, before the first log line, so every
+    /// subsequent `emit` of that worker is counted. The card names the
+    /// `Running` column the ticket is moved to — the phase the harness plays —
+    /// rather than the column it was dispatched from: the board describes what
+    /// is happening now, while the dispatched role stays in the log header.
+    fn track_start(&self, ticket: &Ticket) {
+        let harness = self.config().get().resolved_harness();
+        let Ok(mut runtime) = self.runtime.lock() else {
+            return;
+        };
+        runtime.insert(
+            ticket.id,
+            AgentRun {
+                role: Role::for_status(Status::Running),
+                state: AgentState::Running,
+                step: 0,
+                last_level: LogLevel::Info,
+                last_message: String::new(),
+                started_at: Utc::now(),
+                harness,
+                changed_files: Vec::new(),
+                elapsed: Duration::ZERO,
+            },
+        );
+    }
+
+    /// Move the card to another phase. Unknown ids are ignored: a worker can
+    /// reach this point after its entry was removed (stopped flow).
+    fn track_phase(&self, ticket_id: i64, state: AgentState) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            if let Some(run) = runtime.get_mut(&ticket_id) {
+                run.state = state;
+            }
+        }
+    }
+
+    /// Count one emitted log line and keep it as the card preview.
+    ///
+    /// The level is parsed here rather than by the caller so the raw `emit`
+    /// string stays the single vocabulary shared with the console.
+    fn track_log(&self, ticket_id: i64, level: &str, message: &str) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            if let Some(run) = runtime.get_mut(&ticket_id) {
+                run.step = run.step.saturating_add(1);
+                run.last_level = LogLevel::parse(level);
+                run.last_message = truncate_chars(message, MAX_MESSAGE_CHARS);
+            }
+        }
+    }
+
+    /// Absorb one harness tick: elapsed time plus the files seen so far.
+    ///
+    /// Ticks only add to the file list ([`merge_changed_files`] sorts,
+    /// deduplicates and drops blanks), so a file that leaves `git status`
+    /// between two ticks — renamed, committed — stays on the card.
+    fn track_tick(&self, ticket_id: i64, tick: &HarnessTick) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            if let Some(run) = runtime.get_mut(&ticket_id) {
+                run.elapsed = tick.elapsed;
+                merge_changed_files(&mut run.changed_files, tick.changed_files.iter().cloned());
+            }
+        }
+    }
+
+    /// Drop the card once the worker is done, whatever the outcome.
+    fn track_end(&self, ticket_id: i64) {
+        if let Ok(mut runtime) = self.runtime.lock() {
+            runtime.remove(&ticket_id);
+        }
+    }
+
+    /// Full agents board for the UI: harness slots, live cards, orchestrator
+    /// progress.
+    ///
+    /// `project_id` scopes the board to one project; `None` returns every live
+    /// run plus every ticket, which is what the global view shows. The live
+    /// map is cloned and released before any SQLite, `git` or `PATH` call, so a
+    /// slow query can never block the workers that write it.
+    ///
+    /// Totality: an unreadable database yields empty tasks/stats instead of an
+    /// error, and a run whose ticket vanished mid-flight still produces a card
+    /// (with an empty code) when no project filter is applied.
+    pub fn agents(&self, project_id: Option<i64>) -> AgentBoard {
+        let config = self.config().get();
+        let mut runs: Vec<(i64, AgentRun)> = self
+            .runtime
+            .lock()
+            .map(|runtime| runtime.iter().map(|(id, run)| (*id, run.clone())).collect())
+            .unwrap_or_default();
+
+        let tickets = self.db.list_tickets(project_id).unwrap_or_default();
+        let stats = self.db.stats(project_id).unwrap_or_default();
+
+        // With an explicit project, the ticket list is the authority: a run
+        // whose ticket is not on that board is not shown at all. Without one,
+        // every live entry is returned even if its ticket row is gone.
+        if project_id.is_some() {
+            let allowed: BTreeSet<i64> = tickets.iter().map(|ticket| ticket.id).collect();
+            runs.retain(|(id, _)| allowed.contains(id));
+        }
+        runs.sort_by(|left, right| {
+            left.1
+                .started_at
+                .cmp(&right.1.started_at)
+                .then(left.0.cmp(&right.0))
+        });
+
+        let by_id: BTreeMap<i64, &Ticket> =
+            tickets.iter().map(|ticket| (ticket.id, ticket)).collect();
+        let now = Utc::now();
+        let agents: Vec<AgentProgress> = runs
+            .iter()
+            .map(|(ticket_id, run)| {
+                let ticket = by_id.get(ticket_id);
+                let wall = now
+                    .signed_duration_since(run.started_at)
+                    .to_std()
+                    .unwrap_or_default();
+                AgentProgress {
+                    ticket_id: *ticket_id,
+                    ticket_code: ticket.map(|ticket| ticket.code.clone()).unwrap_or_default(),
+                    title: ticket
+                        .map(|ticket| ticket.title.clone())
+                        .unwrap_or_default(),
+                    role: run.role,
+                    state: run.state,
+                    harness: run.harness,
+                    step: run.step,
+                    last_level: run.last_level,
+                    last_message: run.last_message.clone(),
+                    started_at: Some(run.started_at),
+                    elapsed: wall.max(run.elapsed),
+                    changed_files: run.changed_files.clone(),
+                    worktree_path: ticket
+                        .map(|ticket| ticket.worktree_path.clone())
+                        .unwrap_or_default(),
+                }
+            })
+            .collect();
+
+        // Slots follow the same filtered set as the cards, so a harness row can
+        // never list a ticket the agents panel hides.
+        let activity: Vec<(Harness, i64)> = runs
+            .iter()
+            .filter_map(|(id, run)| run.harness.map(|harness| (harness, *id)))
+            .collect();
+        let harnesses = harness_slots(
+            &config,
+            &|harness: Harness| harness.binary().map(binary_on_path).unwrap_or(true),
+            &activity,
+        );
+
+        let tasks: Vec<OrchestratorTask> = tickets
+            .iter()
+            .map(|ticket| OrchestratorTask {
+                id: ticket.id,
+                code: ticket.code.clone(),
+                title: ticket.title.clone(),
+                status: ticket.status,
+                role: Role::for_status(ticket.status),
+                blocked: ticket.blocked(),
+                changed_files: ticket.changed_files.len(),
+                pr_state: ticket.pr_state,
+            })
+            .collect();
+        let project_key = project_id
+            .or_else(|| self.flow_project_id())
+            .and_then(|id| self.db.get_project(id).ok().flatten())
+            .map(|project| project.key)
+            .unwrap_or_default();
+
+        AgentBoard {
+            harnesses,
+            agents,
+            orchestrator: orchestrator_progress(&self.snapshot(), &project_key, &stats, tasks),
         }
     }
 
@@ -260,6 +516,11 @@ impl Orchestrator {
                 if let Ok(mut active) = orchestrator.active.lock() {
                     active.remove(&ticket_id);
                 }
+                // After the active set: the card and the `active` list must
+                // never disagree, and a stop request or an early return skips
+                // no branch because this runs on every path through the
+                // worker.
+                orchestrator.track_end(ticket_id);
             })
             .expect("failed to spawn a ticket worker");
     }
@@ -516,8 +777,15 @@ impl Orchestrator {
         if ticket.status == Status::Running {
             return;
         }
+        // Registered before the first log line so the card exists from the
+        // first frame and its step counter matches the console exactly.
+        self.track_start(&ticket);
         let config = self.config().get();
         let emit = |level: &str, message: &str| {
+            // Instrumented before the durable write: the in-memory board is
+            // the live view and must never lag behind a log that is already
+            // visible in the drawer.
+            self.track_log(ticket_id, level, message);
             let level = match level {
                 "thinking" => LogLevel::Thinking,
                 "step" => LogLevel::Step,
@@ -568,7 +836,9 @@ impl Orchestrator {
             );
         }
 
-        let result: AgentResult = agents::run_agent(ticket.agent_role, &config, &context, &emit);
+        let observe = |tick: &HarnessTick| self.track_tick(ticket_id, tick);
+        let result: AgentResult =
+            agents::run_agent_observed(ticket.agent_role, &config, &context, &emit, Some(&observe));
 
         if self.stop.load(Ordering::SeqCst) {
             let _ = self.db.set_status(ticket_id, Status::Architecture);
@@ -619,6 +889,7 @@ impl Orchestrator {
                     .ok()
                     .flatten()
                     .unwrap_or_else(|| ticket.clone());
+                self.track_phase(ticket_id, AgentState::Finishing);
                 target = match self.merge_and_finish(&fresh, &project, &config, &emit) {
                     Ok(()) => Status::Done,
                     Err(_) => Status::Review,
@@ -646,6 +917,9 @@ impl Orchestrator {
             }
             emit("success", &message);
         } else {
+            // The run ended in an error: the ticket moves back to `Review`, the
+            // card keeps the failure visible until the worker returns.
+            self.track_phase(ticket_id, AgentState::Failed);
             let _ = self.db.update_ticket(
                 ticket_id,
                 &crate::db::TicketPatch {
@@ -860,6 +1134,8 @@ impl Orchestrator {
         emit: &dyn Fn(&str, &str),
     ) -> ReviewVerdict {
         let language = self.language();
+        // The same run card now describes the review phase.
+        self.track_phase(ticket.id, AgentState::Reviewing);
         let _ = self.db.set_status(ticket.id, Status::Review);
         emit(
             "step",
@@ -878,7 +1154,9 @@ impl Orchestrator {
         };
         let mut context = self.context(ticket, workspace);
         context.diff = diff;
-        let result = agents::run_agent(Role::Reviewer, config, &context, emit);
+        let observe = |tick: &HarnessTick| self.track_tick(ticket.id, tick);
+        let result =
+            agents::run_agent_observed(Role::Reviewer, config, &context, emit, Some(&observe));
         let verdict = agents::parse_verdict(&result.summary);
         let notes = if result.summary.trim().is_empty() {
             result.error.unwrap_or_default()
@@ -1243,5 +1521,215 @@ impl Orchestrator {
             .lock()
             .map(|active| active.contains(&ticket_id))
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, AppPaths, ConfigManager};
+    use crate::i18n::Language;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cascade-{name}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Two projects on disk with an in-memory database, Dry-Run forced: a unit
+    /// test must never execute an installed CLI.
+    fn fixture(name: &str) -> (PathBuf, Arc<Database>, Project, Project) {
+        let home = scratch(name);
+        let repo = home.join("repo");
+        let other = home.join("other");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(repo.join("README.md"), "# Demo\n").unwrap();
+        std::fs::write(other.join("README.md"), "# Other\n").unwrap();
+        let config = ConfigManager::in_memory(AppConfig {
+            language: Language::En,
+            dry_run: true,
+            auto_validate: true,
+            max_parallel: 1,
+            ..AppConfig::default()
+        });
+        let db = Database::open(AppPaths { home: home.clone() }, config, false).unwrap();
+        let project = db
+            .create_project("Demo", &repo.display().to_string(), Some("LIVE"), false, "")
+            .unwrap();
+        let foreign = db
+            .create_project(
+                "Other",
+                &other.display().to_string(),
+                Some("FAR"),
+                false,
+                "",
+            )
+            .unwrap();
+        (home, db, project, foreign)
+    }
+
+    #[test]
+    fn the_board_follows_a_live_run_and_forgets_it_afterwards() {
+        let (home, db, project, foreign) = fixture("agents-board");
+        let ticket = db
+            .create_ticket(
+                Some(project.id),
+                "Instrument a run",
+                "intent",
+                Status::Architecture,
+                "",
+            )
+            .unwrap();
+        let foreign_ticket = db
+            .create_ticket(
+                Some(foreign.id),
+                "Elsewhere",
+                "intent",
+                Status::Architecture,
+                "",
+            )
+            .unwrap();
+
+        let orchestrator = Orchestrator::new(db.clone());
+        assert!(
+            orchestrator.agents(Some(project.id)).agents.is_empty(),
+            "an idle orchestrator exposes no card"
+        );
+
+        let (started, message) = orchestrator.run_ticket(ticket.id);
+        assert!(started, "the ticket did not start: {message}");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut steps = Vec::new();
+        let mut saw_running = false;
+        let mut leaked = false;
+        while Instant::now() < deadline {
+            if let Some(agent) = orchestrator
+                .agents(Some(project.id))
+                .agents
+                .into_iter()
+                .find(|agent| agent.ticket_id == ticket.id)
+            {
+                if agent.state == AgentState::Running {
+                    saw_running = true;
+                    assert_eq!(
+                        agent.role,
+                        Role::Implementer,
+                        "a Running agent plays the implementation phase"
+                    );
+                    assert!(agent.step > 0, "the run already emitted log lines");
+                    assert!(!agent.last_message.is_empty());
+                    // The card preview must be one of the last persisted logs:
+                    // it is written just before `add_log`, so it can only be
+                    // ahead by the line being inserted right now.
+                    let logs = db.logs(ticket.id, 0, 1_000).unwrap();
+                    assert!(
+                        logs.iter()
+                            .rev()
+                            .take(5)
+                            .any(|log| log.message == agent.last_message),
+                        "card message {:?} is not the last log line",
+                        agent.last_message
+                    );
+                    // `Some(project)` never leaks a foreign ticket; `None`
+                    // returns every live run.
+                    leaked |= !orchestrator.agents(Some(foreign.id)).agents.is_empty();
+                    assert!(
+                        orchestrator
+                            .agents(None)
+                            .agents
+                            .iter()
+                            .any(|live| live.ticket_id == ticket.id),
+                        "without a filter every live run is shown"
+                    );
+                    steps.push(agent.step);
+                } else if saw_running {
+                    // The entry only disappears when the worker returns.
+                    break;
+                }
+            } else if saw_running {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        assert!(saw_running, "no Running agent was exposed during the run");
+        assert!(!leaked, "a ticket of another project leaked into the board");
+        assert!(
+            steps.windows(2).any(|pair| pair[1] > pair[0]),
+            "the step counter never grew: {steps:?}"
+        );
+        assert!(
+            foreign_ticket.id != ticket.id,
+            "sanity: two distinct tickets"
+        );
+        // The card must vanish once the worker returns: success, failure and a
+        // stop request all leave through the same wrapper.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && !orchestrator.agents(None).agents.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            orchestrator.agents(Some(project.id)).agents.is_empty(),
+            "no ghost card once the run is over"
+        );
+        assert!(orchestrator.agents(None).agents.is_empty());
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn stopping_the_flow_removes_every_agent_card() {
+        let (home, db, project, _foreign) = fixture("agents-stop");
+        let ticket = db
+            .create_ticket(
+                Some(project.id),
+                "Stop me",
+                "intent",
+                Status::Architecture,
+                "",
+            )
+            .unwrap();
+        let orchestrator = Orchestrator::new(db);
+        let (started, message) = orchestrator.start_flow(Some(project.id));
+        assert!(started, "the flow did not start: {message}");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut seen = false;
+        while Instant::now() < deadline {
+            seen |= orchestrator
+                .agents(Some(project.id))
+                .agents
+                .iter()
+                .any(|agent| agent.ticket_id == ticket.id);
+            if seen {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(seen, "the flow never exposed its running ticket");
+
+        let (stopped, _) = orchestrator.stop_flow();
+        assert!(stopped, "the flow was already finished");
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && !orchestrator.agents(None).agents.is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            orchestrator.agents(None).agents.is_empty(),
+            "ghost agents survived stop_flow: {:?}",
+            orchestrator.agents(None).agents
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn log_previews_are_truncated_on_character_boundaries() {
+        let long = "é".repeat(MAX_MESSAGE_CHARS + 120);
+        let cut = truncate_chars(&long, MAX_MESSAGE_CHARS);
+        assert_eq!(cut.chars().count(), MAX_MESSAGE_CHARS);
+        assert!(cut.chars().all(|character| character == 'é'));
+        assert_eq!(truncate_chars("short", MAX_MESSAGE_CHARS), "short");
     }
 }

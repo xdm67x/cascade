@@ -154,11 +154,13 @@ crates/cascade-core/            UI-agnostic engine (no GPUI dependency)
   pull_requests.rs              commit / push / PR creation, review diff, merge + local fallback
   config.rs                     ~/.cascade/config.json (language, harness, per-phase models, policy)
   i18n.rs + locales/*.yml       FR/EN catalogs embedded with include_str!
+  agent_status.rs               progress vocabulary (AgentState, AgentBoard) + pure aggregations
   agents/
     harness.rs                  Claude Code / Hermes / Pi / OpenCode / custom runner
     planner.rs                  orchestrator: brief -> dependency-linked tickets (JSON)
     tools.rs                    ticket context + workspace tree for the Dry-Run
-  orchestrator.rs               feature planning + thread-based flow: parallelism, live logs
+  orchestrator.rs               feature planning + thread-based flow: parallelism, live logs,
+                                in-memory agent board
 crates/cascade-app/             GPUI desktop app
   main.rs                       window + dark theme
   app.rs                        shared state, header, polling, toasts, modals
@@ -173,9 +175,17 @@ scripts/bundle_macos.sh         .app + DMG
 bacon.toml                      check / test / clippy / run jobs
 ```
 
-**No background task touches the UI.** Agent workers only write to SQLite; the view polls
-`db.signature()` plus the orchestrator snapshot every 350 ms and reloads what changed. This
-keeps the render loop independent from the agents and avoids cross-thread UI access.
+**No background task touches the UI.** Agent workers write to SQLite and to a small in-memory
+progress overlay (`Orchestrator::runtime`); the view polls `db.signature()` plus the orchestrator
+snapshot every 350 ms and reloads what changed. Two read APIs coexist on purpose: `snapshot()` is
+the coarse flow state (`running`, `active`, `message`) that has always driven the header, while
+`agents(project_id)` returns an `AgentBoard` — the four harness rows, one card per live ticket
+(phase, step counter, last log preview, changed files) and the orchestrator progress. The overlay
+is never persisted: a card is created by the worker that runs the ticket and removed by the same
+worker on every exit path, so it lives exactly as long as the run (`stop_flow` included) and the
+durable history stays in `run_logs` and `tickets`, with no schema change and no write transaction
+per log line. The runtime mutex is cloned and released before any SQLite, `git` or `PATH` probe,
+so a slow query can never block a worker.
 
 **Translations** live in `crates/cascade-core/locales/{en,fr}.yml` (flat `key: text` maps,
 `{placeholders}` allowed). They are parsed once, at first use, from the bytes embedded in the
@@ -201,10 +211,13 @@ multi-project isolation (codes, stats, cross-project dependencies refused, legac
 worktree cleanup, flow tracking), per-ticket worktree creation/reuse, translations (catalog
 parity, interpolation, status labels), agent tools sandboxing, the planner (JSON plan parsing,
 forward dependencies refused, dry-run split and dependency links persisted as backlog tickets),
-harness command construction and shell quoting, dry-run agents, the pull request lifecycle
-(local merge, conflict abort, truncated review diff, verdict parsing) and end-to-end dry-run
-flows asserting that tickets reach `Done` in their own worktrees with a reviewed and merged
-(simulated) PR, plus the paused-review path finished by `merge_ticket_pr`.
+harness command construction and shell quoting, live harness ticks (elapsed time, line count,
+files visible before the process exits, empty list on a failing `git status`), dry-run agents, the
+pull request lifecycle (local merge, conflict abort, truncated review diff, verdict parsing),
+the in-memory agent board (a running ticket exposed with a growing step counter and its last log,
+project scoping, no ghost card after success or `stop_flow`) and end-to-end dry-run flows
+asserting that tickets reach `Done` in their own worktrees with a reviewed and merged (simulated)
+PR, plus the paused-review path finished by `merge_ticket_pr`.
 
 ---
 
