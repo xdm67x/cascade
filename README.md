@@ -52,8 +52,14 @@ models are optional overrides of the harness default:
 An absent, empty or whitespace-only entry means "use the default model of the harness".
 The slots map onto the phase roles (`Role::Orchestrator` → planning, `Role::Architect` →
 architecture, `Role::Implementer` → implementation, `Role::Reviewer` → review); the values
-are forwarded verbatim to the CLI and are never validated against
-`Harness::model_suggestions`.
+are forwarded verbatim to the CLI (as `--model <value>`, or as `{model}` in a custom
+command) and are never validated against `Harness::model_suggestions`.
+
+That whole path — persisted config → `model_for` → command line → real process — is pinned by
+the integration suite `crates/cascade-core/tests/agent_models.rs`: it drives a `Custom` harness
+running `echo`, so it proves the behaviour on a machine where no agent CLI is installed, and it
+also checks that a phase without a model fails with its phase name instead of borrowing another
+phase's model.
 
 The **Settings** dialog edits these overrides directly: one editable field per phase
 (Planning, Architecture, Implementation, Review), each with a narrow dropdown that offers
@@ -130,13 +136,18 @@ column it sits in. The *Running* column is driven by the flow engine.
 Cascade delegates ticket execution to an existing coding-agent CLI instead of always running its
 own tool loop:
 
-| Harness       | Invocation (non-interactive)                            |
-| ------------- | ------------------------------------------------------- |
-| Claude Code   | `claude -p "<prompt>" --output-format text`             |
-| Hermes Agent  | `hermes -z "<prompt>"`                                  |
-| Pi            | `pi -p "<prompt>" --mode text --no-session`             |
-| OpenCode      | `opencode run "<prompt>"`                               |
-| Custom        | the command in Settings, `{prompt}` substituted         |
+| Harness       | Invocation (non-interactive)                                        |
+| ------------- | ------------------------------------------------------------------- |
+| Claude Code   | `claude -p "<prompt>" --output-format text [--model <model>]`       |
+| Hermes Agent  | `hermes -z "<prompt>" [--yolo] [--model <model>]`                    |
+| Pi            | `pi -p "<prompt>" --mode text --no-session [--model <model>]`        |
+| OpenCode      | `opencode run [--model <model>] "<prompt>"` (flag before the prompt) |
+| Custom        | the command in Settings, `{prompt}` and `{model}` substituted        |
+
+The optional `--model` comes from the **phase** of the run: the planner passes
+`Role::Orchestrator` (planning), each agent its own role (architecture,
+implementation, review). A phase without a model produces exactly the command
+line shown above, and a whitespace-only value counts as no model.
 
 There is **no built-in LLM loop**: Cascade always delegates to an installed agent. When the
 configured harness is missing (or `Auto` finds none), the app switches to a deterministic
@@ -212,9 +223,14 @@ multi-project isolation (codes, stats, cross-project dependencies refused, legac
 worktree cleanup, flow tracking), per-ticket worktree creation/reuse, translations (catalog
 parity, interpolation, status labels), agent tools sandboxing, the planner (JSON plan parsing,
 forward dependencies refused, dry-run split and dependency links persisted as backlog tickets),
+<<<<<<< HEAD
 the per-phase model menu of the Settings dialog (harness order, cross-phase reuse,
 deduplication, no self-suggestion), harness command construction and shell quoting, dry-run
 agents, the pull request lifecycle
+=======
+harness command construction (per-phase `--model` propagation and `{model}` quoting) and
+shell quoting, dry-run agents, the pull request lifecycle
+>>>>>>> origin/main
 (local merge, conflict abort, truncated review diff, verdict parsing) and end-to-end dry-run
 flows asserting that tickets reach `Done` in their own worktrees with a reviewed and merged
 (simulated) PR, plus the paused-review path finished by `merge_ticket_pr`.
@@ -263,7 +279,11 @@ git tag v0.1.0 && git push origin v0.1.0
   repository with a warning in the console.
 - **Reset**: delete `~/.cascade/cascade.db` (projects and tickets) and optionally
   `~/.cascade/worktrees/` — the config is kept.
-- **Custom harness**: the command is run through `sh -c` with `{prompt}` replaced by the
-  shell-quoted prompt; an empty command is reported as an error in the ticket console.
+- **Custom harness**: the command is run through `sh -c` with `{prompt}` and `{model}`
+  replaced by shell-quoted values (one pass, so a prompt mentioning `{model}` is not
+  expanded twice); an empty command is reported as `harness.no_command`. A template that
+  uses `{model}` while the phase has no model is refused before execution
+  (`harness.model_required`, with the translated phase name); a template without
+  `{model}` simply ignores the configured model.
 - **GPUI build error about `metal`**: make sure the `runtime_shaders` feature of the `gpui`
   crate is enabled (it is, via `gpui-kit`); otherwise the build needs a full Xcode install.
