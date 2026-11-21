@@ -39,11 +39,25 @@ restarts *that* window instead of leaving the previous one alive.
 Data lives in `~/.cascade/` and is shared with the previous Python build (same SQLite schema,
 same timestamps):
 
-- `config.json` — language, provider, model, API key, active project, options (chmod 600)
+- `config.json` — language, harness, per-phase models, provider, model, API key, active project, options (chmod 600)
 - `cascade.db` — projects, tickets, dependencies, execution logs
 - `worktrees/<project-key>/<ticket>/` — one git checkout per ticket
 
 `CASCADE_HOME=/other/folder` isolates this data (tests, profiles).
+
+`config.json` stays compatible in both directions: every key is `#[serde(default)]`, so a
+file written by an older build (no `harness`, no `agent_models`) still loads. Per-phase
+models are optional overrides of the harness default:
+
+```json
+"harness": "claude",
+"agent_models": { "planning": "", "architecture": "opus", "implementation": "sonnet", "review": "haiku" }
+```
+
+An absent, empty or whitespace-only entry means "use the default model of the harness".
+The slots map onto the phase roles (`Role::Spec` → planning, `Role::Architect` →
+architecture, `Role::Coder` → implementation, `Role::Reviewer` → review); the values are
+forwarded verbatim to the CLI and are never validated against `Harness::model_suggestions`.
 
 On first launch, a demo project (`~/.cascade/demo-project`, a git repository created
 automatically) and four linked tickets are created so you can try the flow immediately.
@@ -103,7 +117,7 @@ crates/cascade-core/            UI-agnostic engine (no GPUI dependency)
   db.rs                         rusqlite, SQLAlchemy-compatible schema, migrations, seed
   dag.rs                        topological sort, cycles, waves, critical path, dagre layout
   worktrees.rs                  git worktree lifecycle (one checkout per ticket)
-  config.rs                     ~/.cascade/config.json (providers, models, policy)
+  config.rs                     ~/.cascade/config.json (harness, per-phase models, providers, policy)
   i18n.rs + locales/*.yml       FR/EN catalogs embedded with include_str!
   agents/                       sandboxed tools, dry-run agents, LLM tool-calling loop
   orchestrator.rs               thread-based flow: parallelism, re-evaluation, live logs

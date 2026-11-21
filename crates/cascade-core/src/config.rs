@@ -1,7 +1,8 @@
 //! Persistent application configuration (`~/.cascade/config.json`).
 //!
-//! Settings editable from the Settings dialog live here: language, LLM
-//! provider, credentials and execution policy. Projects live in SQLite.
+//! Settings editable from the Settings dialog live here: language, execution
+//! harness, LLM provider, credentials, per-phase model overrides and execution
+//! policy. Projects live in SQLite.
 //! The file is written with `0600` permissions because it can hold an API key.
 
 use std::fs;
@@ -11,6 +12,7 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Language;
+use crate::models::Role;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -81,6 +83,131 @@ impl Provider {
     }
 }
 
+/// Agent CLI used to run the phases.
+///
+/// Persisted as a lowercase string; `Auto` keeps the historical behaviour
+/// (whatever model the CLI picks by default).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Harness {
+    Claude,
+    Hermes,
+    Opencode,
+    Pi,
+    #[default]
+    Auto,
+    Custom,
+}
+
+impl Harness {
+    pub const ALL: [Harness; 6] = [
+        Harness::Claude,
+        Harness::Hermes,
+        Harness::Opencode,
+        Harness::Pi,
+        Harness::Auto,
+        Harness::Custom,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Hermes => "hermes",
+            Harness::Opencode => "opencode",
+            Harness::Pi => "pi",
+            Harness::Auto => "auto",
+            Harness::Custom => "custom",
+        }
+    }
+
+    pub fn parse(value: &str) -> Harness {
+        Harness::ALL
+            .into_iter()
+            .find(|harness| harness.as_str() == value)
+            .unwrap_or_default()
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Harness::Claude => "Claude Code",
+            Harness::Hermes => "Hermes",
+            Harness::Opencode => "OpenCode",
+            Harness::Pi => "Pi",
+            Harness::Auto => "Auto",
+            Harness::Custom => "Custom",
+        }
+    }
+
+    /// Models proposed by the Settings combobox for this harness.
+    ///
+    /// Purely indicative: the value typed by the user is forwarded verbatim to
+    /// the CLI and is never validated against this list.
+    pub fn model_suggestions(self) -> &'static [&'static str] {
+        match self {
+            Harness::Claude => &["opus", "sonnet", "haiku"],
+            Harness::Hermes => &["anthropic/claude-sonnet-4.6"],
+            Harness::Opencode => &["anthropic/claude-sonnet-5-5"],
+            Harness::Pi | Harness::Auto | Harness::Custom => &[],
+        }
+    }
+}
+
+/// Model override per agent phase, persisted under `agent_models`.
+///
+/// An empty — or whitespace-only — entry means "use the harness default
+/// model". Values are stored verbatim by [`AgentModels::set`] and cleaned up
+/// on read ([`AgentModels::for_role`] callers trim through
+/// [`AppConfig::model_for`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentModels {
+    pub planning: String,
+    pub architecture: String,
+    pub implementation: String,
+    pub review: String,
+}
+
+impl AgentModels {
+    /// Model configured for `role`; `""` when the phase has no override.
+    ///
+    /// The four slots map onto the phase roles: `planning` for [`Role::Spec`]
+    /// (planning/orchestration), `architecture` for [`Role::Architect`],
+    /// `implementation` for [`Role::Coder`] and `review` for
+    /// [`Role::Reviewer`].
+    pub fn for_role(&self, role: Role) -> &str {
+        match role {
+            Role::Spec => &self.planning,
+            Role::Architect => &self.architecture,
+            Role::Coder => &self.implementation,
+            Role::Reviewer => &self.review,
+        }
+    }
+
+    /// Store `model` verbatim for `role` (no trimming here: see
+    /// [`AppConfig::model_for`]).
+    pub fn set(&mut self, role: Role, model: impl Into<String>) {
+        let slot = match role {
+            Role::Spec => &mut self.planning,
+            Role::Architect => &mut self.architecture,
+            Role::Coder => &mut self.implementation,
+            Role::Reviewer => &mut self.review,
+        };
+        *slot = model.into();
+    }
+
+    /// True when every phase falls back to the harness default model.
+    pub fn is_empty(&self) -> bool {
+        [
+            &self.planning,
+            &self.architecture,
+            &self.implementation,
+            &self.review,
+        ]
+        .into_iter()
+        .all(|model| model.trim().is_empty())
+    }
+}
+
 /// Data locations, resolved once at start-up (`CASCADE_HOME` overrides).
 #[derive(Clone, Debug)]
 pub struct AppPaths {
@@ -147,6 +274,10 @@ pub struct AppConfig {
     pub workspace_path: String,
     pub language: Language,
     pub active_project_id: Option<i64>,
+    /// Agent CLI used to run the phases (`auto`: the CLI's own default).
+    pub harness: Harness,
+    /// Per-phase model overrides; empty slots use the harness default.
+    pub agent_models: AgentModels,
     pub provider: Provider,
     pub model: String,
     pub api_key: String,
@@ -167,6 +298,8 @@ impl Default for AppConfig {
                 .unwrap_or_default(),
             language: Language::Fr,
             active_project_id: None,
+            harness: Harness::Auto,
+            agent_models: AgentModels::default(),
             provider: Provider::Openrouter,
             model: Provider::Openrouter.default_model().to_string(),
             api_key: String::new(),
@@ -226,6 +359,17 @@ impl AppConfig {
 
     pub fn workspace(&self) -> PathBuf {
         expand_tilde(&self.workspace_path)
+    }
+
+    /// Model explicitly chosen for `role`, or `None` when the phase should use
+    /// the harness default. Whitespace-only values count as absent.
+    pub fn model_for(&self, role: Role) -> Option<&str> {
+        let model = self.agent_models.for_role(role).trim();
+        if model.is_empty() {
+            None
+        } else {
+            Some(model)
+        }
     }
 }
 
@@ -344,6 +488,9 @@ fn write_config(path: &Path, config: &AppConfig) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     use super::*;
 
     #[test]
@@ -392,5 +539,119 @@ mod tests {
         assert_eq!(reloaded.get().language, Language::En);
         assert_eq!(reloaded.get().api_key, "secret");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// Unique, empty scratch home so tests never read a leftover config.
+    fn scratch_home(tag: &str) -> PathBuf {
+        static SERIAL: AtomicU64 = AtomicU64::new(0);
+        let unique = format!(
+            "cascade-cfg-{tag}-{}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default(),
+            SERIAL.fetch_add(1, Ordering::Relaxed),
+        );
+        let dir = std::env::temp_dir().join(unique);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn legacy_config_without_agent_models_reads_defaults() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{"language":"en","harness":"claude"}"#).unwrap();
+        assert_eq!(config.harness, Harness::Claude);
+        assert_eq!(config.agent_models, AgentModels::default());
+        assert!(config.agent_models.is_empty());
+        for role in Role::ALL {
+            assert_eq!(config.model_for(role), None, "role {role:?}");
+        }
+    }
+
+    #[test]
+    fn agent_models_round_trip_through_config_manager() {
+        let home = scratch_home("agent-models");
+        let paths = AppPaths { home: home.clone() };
+        let manager = ConfigManager::load(&paths);
+        manager.update(|config| {
+            config.harness = Harness::Claude;
+            config.agent_models.planning = "opus".into();
+            config.agent_models.architecture = "opus".into();
+            config.agent_models.implementation = "sonnet".into();
+            config.agent_models.review = "haiku".into();
+        });
+
+        let written = fs::read_to_string(paths.config()).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+        let section = json
+            .get("agent_models")
+            .and_then(|value| value.as_object())
+            .expect("agent_models section is written");
+        assert_eq!(section.len(), 4);
+        assert_eq!(section["planning"], "opus");
+        assert_eq!(section["architecture"], "opus");
+        assert_eq!(section["implementation"], "sonnet");
+        assert_eq!(section["review"], "haiku");
+
+        let reloaded = ConfigManager::load(&paths);
+        let config = reloaded.get();
+        assert_eq!(config.harness, Harness::Claude);
+        assert_eq!(config.model_for(Role::Spec), Some("opus"));
+        assert_eq!(config.model_for(Role::Architect), Some("opus"));
+        assert_eq!(config.model_for(Role::Coder), Some("sonnet"));
+        assert_eq!(config.model_for(Role::Reviewer), Some("haiku"));
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn whitespace_only_model_is_treated_as_absent() {
+        let mut models = AgentModels::default();
+        models.set(Role::Spec, "   ");
+        models.set(Role::Coder, "\t\n");
+
+        let config = AppConfig {
+            agent_models: models,
+            ..AppConfig::default()
+        };
+        assert_eq!(config.model_for(Role::Spec), None);
+        assert_eq!(config.model_for(Role::Coder), None);
+        assert!(config.agent_models.is_empty());
+    }
+
+    #[test]
+    fn agent_models_are_isolated_per_role() {
+        let mut models = AgentModels::default();
+        models.set(Role::Spec, "opus");
+        assert_eq!(models.for_role(Role::Spec), "opus");
+        assert_eq!(models.for_role(Role::Architect), "");
+        assert_eq!(models.for_role(Role::Coder), "");
+        assert_eq!(models.for_role(Role::Reviewer), "");
+        assert!(!models.is_empty());
+
+        models.set(Role::Reviewer, "haiku");
+        assert_eq!(models.planning, "opus");
+        assert_eq!(models.review, "haiku");
+        assert_eq!(models.architecture, "");
+        assert_eq!(models.implementation, "");
+    }
+
+    #[test]
+    fn harness_suggestions_are_informative_only() {
+        assert!(Harness::Claude.model_suggestions().contains(&"sonnet"));
+        for harness in Harness::ALL {
+            // Never panics, and every harness round-trips through its name.
+            let _ = harness.model_suggestions();
+            assert_eq!(Harness::parse(harness.as_str()), harness);
+        }
+        assert!(Harness::Auto.model_suggestions().is_empty());
+        assert!(Harness::Hermes
+            .model_suggestions()
+            .contains(&"anthropic/claude-sonnet-4.6"));
+        assert!(Harness::Opencode
+            .model_suggestions()
+            .contains(&"anthropic/claude-sonnet-5-5"));
     }
 }
