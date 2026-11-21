@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::config::AppConfig;
 use crate::i18n::{t, Language};
+use crate::models::Role;
 
 use super::harness;
 use super::tools::AgentContext;
@@ -63,6 +64,7 @@ pub fn plan(
         workspace,
         &prompt,
         harness::HarnessMode::Plan,
+        Role::Orchestrator,
         language,
         emit,
     );
