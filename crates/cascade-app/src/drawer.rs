@@ -7,7 +7,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::*;
 
 use cascade_core::i18n::{status_label, t};
-use cascade_core::models::{LogLevel, Role, Status, Ticket};
+use cascade_core::models::{LogLevel, PrState, ReviewVerdict, Role, Status, Ticket};
 use cascade_core::theme as th;
 
 use crate::app::{Cascade, DrawerTab};
@@ -629,6 +629,53 @@ impl Cascade {
             }
         }
 
+        if ticket.pr_state != PrState::None || ticket.review_verdict != ReviewVerdict::None {
+            panel = panel.child(section_label(self.tr("drawer.pull_request")));
+            let mut row = div().flex().items_center().gap(px(6.0)).flex_wrap();
+            let (state_key, state_color) = match ticket.pr_state {
+                PrState::Open if ticket.pr_url.trim().is_empty() => ("pr.local", th::WARNING_TEXT),
+                PrState::Open => ("pr.open", th::ACCENT_SOFT),
+                PrState::Merged => ("pr.merged", th::SUCCESS_TEXT),
+                PrState::Closed => ("pr.closed", th::DANGER_TEXT),
+                PrState::None => ("pr.none", th::MUTED),
+            };
+            row = row.child(chip(self.tr(state_key), state_color, th::SURFACE_3));
+            if ticket.review_verdict != ReviewVerdict::None {
+                let (verdict_key, verdict_color) = match ticket.review_verdict {
+                    ReviewVerdict::Approved => ("review.approved", th::SUCCESS_TEXT),
+                    ReviewVerdict::ChangesRequested => {
+                        ("review.changes_requested", th::WARNING_TEXT)
+                    }
+                    ReviewVerdict::None => ("pr.none", th::MUTED),
+                };
+                row = row.child(chip(self.tr(verdict_key), verdict_color, th::SURFACE_3));
+            }
+            panel = panel.child(row);
+            if !ticket.pr_url.trim().is_empty() {
+                panel = panel.child(
+                    div()
+                        .font_family(th::FONT_MONO)
+                        .text_size(px(11.0))
+                        .text_color(rgb(th::ACCENT_SOFT))
+                        .child(ticket.pr_url.clone()),
+                );
+            }
+            if !ticket.review_notes.trim().is_empty() {
+                panel = panel.child(section_label(self.tr("drawer.review_notes")));
+                panel = panel.child(
+                    div()
+                        .p(px(12.0))
+                        .rounded(px(9.0))
+                        .bg(rgb(th::SURFACE))
+                        .border_1()
+                        .border_color(rgb(th::BORDER))
+                        .text_size(px(12.0))
+                        .text_color(rgb(th::TEXT_SOFT))
+                        .child(ticket.review_notes.clone()),
+                );
+            }
+        }
+
         if !ticket.summary.trim().is_empty() {
             panel = panel.child(section_label(self.tr("drawer.summary")));
             panel = panel.child(
@@ -695,21 +742,29 @@ impl Cascade {
         }
 
         if ticket.status == Status::Review {
+            let id = ticket.id;
+            let primary = if ticket.pr_state == PrState::Open {
+                primary_button(
+                    "merge-pr",
+                    self.tr("drawer.merge_pr"),
+                    Some(IconName::GitMerge),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.merge_pr(id, cx)))
+            } else {
+                primary_button(
+                    "accept-work",
+                    self.tr("drawer.validate_work"),
+                    Some(IconName::CheckCheck),
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.accept_work(cx)))
+            };
             panel = panel.child(
                 div()
                     .flex()
                     .gap(px(8.0))
-                    .child(
-                        div().flex_1().child(
-                            primary_button(
-                                "accept-work",
-                                self.tr("drawer.validate_work"),
-                                Some(IconName::CheckCheck),
-                                cx,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.accept_work(cx))),
-                        ),
-                    )
+                    .child(div().flex_1().child(primary))
                     .child(
                         ghost_button(
                             "reject-work",

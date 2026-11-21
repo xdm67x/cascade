@@ -145,6 +145,9 @@ fn context(root: &std::path::Path) -> AgentContext {
         agent_role: "coder".into(),
         parents: Vec::new(),
         changed_files: Vec::new(),
+        diff: String::new(),
+        pr_url: String::new(),
+        review_notes: String::new(),
         language: Language::En,
     }
 }

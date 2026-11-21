@@ -70,6 +70,82 @@ impl Status {
     }
 }
 
+/// Lifecycle of the pull request attached to a ticket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PrState {
+    /// No pull request published yet.
+    #[default]
+    None,
+    Open,
+    Merged,
+    Closed,
+}
+
+impl PrState {
+    pub const ALL: [PrState; 4] = [
+        PrState::None,
+        PrState::Open,
+        PrState::Merged,
+        PrState::Closed,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PrState::None => "none",
+            PrState::Open => "open",
+            PrState::Merged => "merged",
+            PrState::Closed => "closed",
+        }
+    }
+
+    pub fn parse(value: &str) -> PrState {
+        PrState::ALL
+            .into_iter()
+            .find(|state| state.as_str() == value)
+            .unwrap_or_default()
+    }
+
+    /// True while the pull request can still be merged.
+    pub fn mergeable(self) -> bool {
+        matches!(self, PrState::None | PrState::Open)
+    }
+}
+
+/// Outcome of the Reviewer agent's pass over a published diff.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    /// No review ran yet.
+    #[default]
+    None,
+    Approved,
+    ChangesRequested,
+}
+
+impl ReviewVerdict {
+    pub const ALL: [ReviewVerdict; 3] = [
+        ReviewVerdict::None,
+        ReviewVerdict::Approved,
+        ReviewVerdict::ChangesRequested,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReviewVerdict::None => "none",
+            ReviewVerdict::Approved => "approved",
+            ReviewVerdict::ChangesRequested => "changes_requested",
+        }
+    }
+
+    pub fn parse(value: &str) -> ReviewVerdict {
+        ReviewVerdict::ALL
+            .into_iter()
+            .find(|verdict| verdict.as_str() == value)
+            .unwrap_or_default()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -212,6 +288,15 @@ pub struct Ticket {
     pub worktree_path: String,
     pub worktree_branch: String,
     pub changed_files: Vec<String>,
+    /// URL of the GitHub pull request (empty in local mode).
+    pub pr_url: String,
+    pub pr_number: Option<i64>,
+    pub pr_state: PrState,
+    pub review_verdict: ReviewVerdict,
+    /// Reviewer summary: kept and re-injected on the next run after a rejection.
+    pub review_notes: String,
+    /// Branch the ticket branch was created from (diff base for the review).
+    pub base_branch: String,
     pub position: f64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,

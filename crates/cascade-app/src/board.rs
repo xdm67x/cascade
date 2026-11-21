@@ -5,7 +5,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::*;
 
 use cascade_core::i18n::{status_label, t};
-use cascade_core::models::{Status, Ticket};
+use cascade_core::models::{PrState, Status, Ticket};
 use cascade_core::theme as th;
 
 use crate::app::Cascade;
@@ -403,6 +403,44 @@ impl Cascade {
                     .text_color(rgb(th::SUCCESS_TEXT))
                     .child(Icon::new(IconName::Code).size(px(9.5)))
                     .child(ticket.changed_files.len().to_string()),
+            );
+        }
+        // Pull request badge: open (GitHub or local) / merged / closed.
+        if matches!(ticket.status, Status::Review | Status::Done)
+            && ticket.pr_state != PrState::None
+        {
+            let color = match ticket.pr_state {
+                PrState::Open => th::ACCENT_SOFT,
+                PrState::Merged => th::SUCCESS_TEXT,
+                PrState::Closed => th::DANGER_TEXT,
+                PrState::None => th::FAINT,
+            };
+            meta = meta.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(th::SURFACE_2))
+                    .border_1()
+                    .border_color(rgb(th::BORDER))
+                    .child(
+                        Icon::new(IconName::GitPullRequest)
+                            .size(px(10.0))
+                            .text_color(rgb(color)),
+                    )
+                    .child(div().text_size(px(9.8)).text_color(rgb(color)).child(t(
+                        language,
+                        match ticket.pr_state {
+                            PrState::Merged => "pr.merged",
+                            PrState::Closed => "pr.closed",
+                            _ if ticket.pr_url.trim().is_empty() => "pr.local",
+                            _ => "pr.open",
+                        },
+                        &[],
+                    ))),
             );
         }
 

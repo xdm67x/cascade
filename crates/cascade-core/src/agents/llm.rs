@@ -508,4 +508,17 @@ mod tests {
         config.max_steps = 10_000;
         assert_eq!(step_cap(&config), HARD_STEP_CAP);
     }
+
+    #[test]
+    fn reviewer_summary_keeps_the_verdict_marker() {
+        let result = finish(
+            Role::Reviewer,
+            "I reviewed the diff.\nSUMMARY:\nCHANGES REQUESTED\n- missing edge-case test"
+                .to_string(),
+        );
+        assert!(result.success);
+        assert!(result.summary.contains("CHANGES REQUESTED"));
+        let approved = finish(Role::Reviewer, "SUMMARY:\nAPPROVED\n- fine".to_string());
+        assert!(approved.summary.contains("APPROVED"));
+    }
 }

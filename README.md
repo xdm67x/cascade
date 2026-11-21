@@ -69,10 +69,28 @@ automatically) and four linked tickets are created so you can try the flow immed
 5. At execution time Cascade creates (or reuses) the **ticket worktree**: branch `cascade/<code>`
    under `~/.cascade/worktrees/<project-key>/<code>/`. A child ticket's branch is created
    **from its parent's branch**, so it inherits work already delivered upstream.
-6. `Auto-validation` ON → `Done`; OFF → `Review` (the flow pauses until human validation in
-   the **Result** tab).
+6. When the agent finishes, Cascade **commits** the worktree (`{code}: {title}` on
+   `cascade/<code>`), pushes it when an `origin` remote exists and opens a **pull request**
+   (`gh pr create`; an already-open PR for the branch is reused). Without `gh` or a remote it
+   falls back to **local PR mode**: no URL, and the merge runs as `git merge --no-ff` in the
+   project's default branch. The ticket moves to `Review`.
+7. The **Reviewer** agent then reviews the PR diff (`merge-base(base_branch, head)..head`,
+   truncated) and persists its verdict (`approved` / `changes_requested`) plus its notes in the
+   Result tab.
+8. `Auto-merge` ON + `APPROVED` → the PR is merged (squash through `gh`, local merge otherwise)
+   and the ticket becomes `Done`. `CHANGES REQUESTED` — or an unreadable verdict, which defaults
+   to changes requested — sends the ticket back to `Ready` with its notes kept: the next run
+   pushes more commits onto the same branch and the open PR is updated. `Auto-merge` OFF → the
+   flow pauses in `Review` until **Merge PR & finish** (or **Send back to Ready**) in the
+   Result tab.
 
-Cascade does not merge automatically: each ticket's work stays on its `cascade/<code>` branch.
+Statuses: `Backlog → Spec → Ready → Running → Review → Done`. `Review` now means "PR open,
+review pass done, waiting for the merge decision". Two settings drive this: `auto_pr` opens a
+PR after every implementation, `auto_validate` merges it automatically once the review is
+approved (it no longer skips the review).
+
+Stacked PRs are out of scope: the PR base is always the project's default branch, even when a
+child branch was created from its parent's branch.
 
 Drag & drop between columns updates the status in the database (the *Running* column is driven
 by the flow engine).
@@ -105,6 +123,7 @@ crates/cascade-core/            UI-agnostic engine (no GPUI dependency)
   db.rs                         rusqlite, SQLAlchemy-compatible schema, migrations, seed
   dag.rs                        topological sort, cycles, waves, critical path, dagre layout
   worktrees.rs                  git worktree lifecycle (one checkout per ticket)
+  pull_requests.rs              commit / push / PR creation, review diff, merge + local fallback
   config.rs                     ~/.cascade/config.json (providers, models, policy)
   i18n.rs + locales/*.yml       FR/EN catalogs embedded with include_str!
   agents/                       sandboxed tools, dry-run agents, LLM tool-calling loop
@@ -166,8 +185,10 @@ multi-project isolation (codes, stats, cross-project dependencies refused), proj
 (SQL cascade onto tickets/dependencies/logs, active-project repointing, worktree cleanup,
 flow tracking), per-ticket worktree creation/reuse, translations (catalog parity,
 interpolation, status labels), agent tools sandboxing (path escape, `.git`, blocklist),
-dry-run spec/dev agents, and a full end-to-end dry-run flow asserting that two linked tickets
-reach `Done` in their own worktrees and leave agent logs.
+dry-run spec/dev agents, the pull request lifecycle (commit without remote, local merge,
+conflict abort, truncated review diff, verdict parsing) and end-to-end dry-run flows
+asserting that tickets reach `Done` in their own worktrees with a reviewed and merged
+(simulated) PR, plus the paused-review path finished by `merge_ticket_pr`.
 
 ---
 

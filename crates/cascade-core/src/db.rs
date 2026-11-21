@@ -15,7 +15,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::config::{expand_tilde, AppConfig, AppPaths, ConfigManager};
 use crate::dag;
 use crate::i18n::{status_label, t, Language};
-use crate::models::{Edge, LogEntry, LogLevel, Project, Role, Stats, Status, Ticket, TicketRef};
+use crate::models::{
+    Edge, LogEntry, LogLevel, PrState, Project, ReviewVerdict, Role, Stats, Status, Ticket,
+    TicketRef,
+};
 use crate::worktrees;
 
 pub type Result<T> = std::result::Result<T, DbError>;
@@ -47,6 +50,12 @@ pub struct TicketPatch {
     pub position: Option<f64>,
     pub worktree_path: Option<String>,
     pub worktree_branch: Option<String>,
+    pub pr_url: Option<String>,
+    pub pr_number: Option<i64>,
+    pub pr_state: Option<PrState>,
+    pub review_verdict: Option<ReviewVerdict>,
+    pub review_notes: Option<String>,
+    pub base_branch: Option<String>,
 }
 
 pub fn now() -> DateTime<Utc> {
@@ -104,6 +113,12 @@ CREATE TABLE IF NOT EXISTS tickets (
     worktree_path TEXT NOT NULL,
     worktree_branch VARCHAR(160) NOT NULL,
     changed_files JSON NOT NULL,
+    pr_url TEXT NOT NULL DEFAULT '',
+    pr_number INTEGER,
+    pr_state VARCHAR(16) NOT NULL DEFAULT 'none',
+    review_verdict VARCHAR(24) NOT NULL DEFAULT 'none',
+    review_notes TEXT NOT NULL DEFAULT '',
+    base_branch TEXT NOT NULL DEFAULT '',
     position FLOAT NOT NULL,
     created_at DATETIME NOT NULL,
     updated_at DATETIME NOT NULL,
@@ -218,6 +233,12 @@ impl Database {
                 ("project_id", "INTEGER"),
                 ("worktree_path", "TEXT DEFAULT ''"),
                 ("worktree_branch", "TEXT DEFAULT ''"),
+                ("pr_url", "TEXT DEFAULT ''"),
+                ("pr_number", "INTEGER"),
+                ("pr_state", "VARCHAR(16) DEFAULT 'none'"),
+                ("review_verdict", "VARCHAR(24) DEFAULT 'none'"),
+                ("review_notes", "TEXT DEFAULT ''"),
+                ("base_branch", "TEXT DEFAULT ''"),
             ];
             for (name, ddl) in additions {
                 if !columns.iter().any(|column| column == name) {
@@ -758,6 +779,18 @@ impl Database {
             push!(patch.summary.clone(), "summary");
             push!(patch.worktree_path.clone(), "worktree_path");
             push!(patch.worktree_branch.clone(), "worktree_branch");
+            push!(patch.pr_url.clone(), "pr_url");
+            push!(patch.pr_number, "pr_number");
+            push!(patch.review_notes.clone(), "review_notes");
+            push!(patch.base_branch.clone(), "base_branch");
+            if let Some(state) = patch.pr_state {
+                assignments.push("pr_state = ?".to_string());
+                values.push(Box::new(state.as_str().to_string()));
+            }
+            if let Some(verdict) = patch.review_verdict {
+                assignments.push("review_verdict = ?".to_string());
+                values.push(Box::new(verdict.as_str().to_string()));
+            }
             if let Some(status) = patch.status {
                 assignments.push("status = ?".to_string());
                 values.push(Box::new(status.as_str().to_string()));
@@ -1222,6 +1255,18 @@ fn ticket_from_row(row: &rusqlite::Row) -> rusqlite::Result<Ticket> {
         worktree_path: row.get("worktree_path")?,
         worktree_branch: row.get("worktree_branch")?,
         changed_files: serde_json::from_str(&changed_files).unwrap_or_default(),
+        pr_url: row.get("pr_url").unwrap_or_default(),
+        pr_number: row.get("pr_number").unwrap_or(None),
+        pr_state: PrState::parse(
+            &row.get::<_, Option<String>>("pr_state")?
+                .unwrap_or_default(),
+        ),
+        review_verdict: ReviewVerdict::parse(
+            &row.get::<_, Option<String>>("review_verdict")?
+                .unwrap_or_default(),
+        ),
+        review_notes: row.get("review_notes").unwrap_or_default(),
+        base_branch: row.get("base_branch").unwrap_or_default(),
         position: row.get("position")?,
         created_at: parse_timestamp(&row.get::<_, String>("created_at")?).unwrap_or_else(now),
         updated_at: parse_timestamp(&row.get::<_, String>("updated_at")?).unwrap_or_else(now),
@@ -1387,6 +1432,88 @@ mod tests {
         let tickets = db.list_tickets(Some(projects[0].id)).unwrap();
         assert_eq!(tickets.len(), 4);
         assert_eq!(db.stats(Some(projects[0].id)).unwrap().total(), 4);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_a_legacy_database_without_pr_columns() {
+        let dir = std::env::temp_dir().join(format!("cascade-legacy-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let database_path = dir.join("cascade.db");
+        {
+            // Schema written by the pre-PR build (no pr_*/review_*/base_branch).
+            let conn = Connection::open(&database_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE projects (
+                    id INTEGER PRIMARY KEY, "key" VARCHAR(12) NOT NULL, name VARCHAR(120) NOT NULL,
+                    path TEXT NOT NULL, default_branch VARCHAR(120) NOT NULL,
+                    worktree_root TEXT NOT NULL, description TEXT NOT NULL,
+                    created_at DATETIME NOT NULL, updated_at DATETIME NOT NULL
+                );
+                CREATE TABLE tickets (
+                    id INTEGER PRIMARY KEY, project_id INTEGER,
+                    code VARCHAR(16) NOT NULL, title VARCHAR(240) NOT NULL,
+                    intent TEXT NOT NULL, spec TEXT NOT NULL,
+                    status VARCHAR(16) NOT NULL, agent_role VARCHAR(16) NOT NULL,
+                    summary TEXT NOT NULL, worktree_path TEXT NOT NULL,
+                    worktree_branch VARCHAR(160) NOT NULL, changed_files JSON NOT NULL,
+                    position FLOAT NOT NULL, created_at DATETIME NOT NULL,
+                    updated_at DATETIME NOT NULL, started_at DATETIME, finished_at DATETIME
+                );
+                CREATE TABLE dependencies (
+                    ticket_id INTEGER NOT NULL, depends_on_id INTEGER NOT NULL,
+                    created_at DATETIME NOT NULL,
+                    PRIMARY KEY (ticket_id, depends_on_id)
+                );
+                CREATE TABLE run_logs (
+                    id INTEGER PRIMARY KEY, ticket_id INTEGER NOT NULL,
+                    level VARCHAR(16) NOT NULL, message TEXT NOT NULL,
+                    run_id VARCHAR(36) NOT NULL, created_at DATETIME NOT NULL
+                );
+                INSERT INTO projects VALUES
+                    (1, 'OLD', 'Old', '/tmp/old', 'main', '', '', '2026-01-01 00:00:00.000000', '2026-01-01 00:00:00.000000');
+                INSERT INTO tickets VALUES
+                    (1, 1, 'OLD-1', 'Legacy ticket', '', '', 'review', 'coder', 'done', '/tmp/wt', 'cascade/old-1',
+                     '["src/lib.rs"]', 0, '2026-01-01 00:00:00.000000', '2026-01-01 00:00:00.000000', NULL, NULL);
+                "#,
+            )
+            .unwrap();
+        }
+
+        let paths = AppPaths { home: dir.clone() };
+        let config = ConfigManager::in_memory(AppConfig {
+            language: Language::En,
+            ..AppConfig::default()
+        });
+        let db = Database::open(paths, config, false).unwrap();
+        let ticket = db.get_ticket(1).unwrap().expect("legacy ticket must open");
+        assert_eq!(ticket.code, "OLD-1");
+        assert_eq!(ticket.pr_state, PrState::None);
+        assert_eq!(ticket.review_verdict, ReviewVerdict::None);
+        assert!(ticket.pr_url.is_empty() && ticket.base_branch.is_empty());
+        assert_eq!(ticket.changed_files, vec!["src/lib.rs".to_string()]);
+
+        // The migrated columns are writable.
+        db.update_ticket(
+            ticket.id,
+            &TicketPatch {
+                pr_url: Some("https://github.com/acme/repo/pull/3".into()),
+                pr_number: Some(3),
+                pr_state: Some(PrState::Open),
+                review_verdict: Some(ReviewVerdict::ChangesRequested),
+                review_notes: Some("add a test".into()),
+                base_branch: Some("main".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let migrated = db.get_ticket(1).unwrap().unwrap();
+        assert_eq!(migrated.pr_number, Some(3));
+        assert_eq!(migrated.pr_state, PrState::Open);
+        assert_eq!(migrated.review_verdict, ReviewVerdict::ChangesRequested);
+        assert_eq!(migrated.base_branch, "main");
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

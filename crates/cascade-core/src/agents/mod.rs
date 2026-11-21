@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::AppConfig;
 use crate::i18n::{t, Language};
-use crate::models::Role;
+use crate::models::{ReviewVerdict, Role};
 
 pub use loop_watch::{step_signature, LoopWatcher};
 pub use tools::{AgentContext, ParentContext, WorkspaceTools};
@@ -689,18 +689,60 @@ fn dry_dev(role: Role, config: &AppConfig, context: &AgentContext, emit: Emit<'_
 fn dry_review(context: &AgentContext, emit: Emit<'_>) -> AgentResult {
     let language = context.language;
     emit("thinking", &t(language, "review.dry_thinking", &[]));
-    beat(350);
-    let tools = WorkspaceTools::new(&context.workspace, 30, language);
-    emit("tool", &shorten(&tools.file_tree(50), 700));
-    beat(400);
-    emit("info", &t(language, "review.dry_check", &[]));
     beat(300);
+    if !context.diff.trim().is_empty() {
+        emit(
+            "info",
+            &t(
+                language,
+                "review.dry_diff",
+                &[("count", &context.diff.chars().count().to_string())],
+            ),
+        );
+        beat(200);
+    }
+    // Simulated read of the delivered files (the review never writes).
+    for path in context.changed_files.iter().take(6) {
+        emit("tool", &t(language, "review.dry_file", &[("path", path)]));
+        beat(140);
+    }
+    beat(250);
+    emit("info", &t(language, "review.dry_check", &[]));
+    beat(250);
     emit("success", &t(language, "review.dry_done", &[]));
     AgentResult::ok(t(
         language,
         "review.dry_summary",
         &[("code", &context.ticket_code)],
     ))
+}
+
+/// Read the Reviewer's verdict from its summary.
+///
+/// The prompt asks for an explicit `APPROVED` / `CHANGES REQUESTED` marker; an
+/// ambiguous answer defaults to `ChangesRequested` because merging unreviewed
+/// work is the dangerous failure mode.
+pub fn parse_verdict(summary: &str) -> ReviewVerdict {
+    let lowered = summary.to_lowercase();
+    for marker in [
+        "changes requested",
+        "changes_requested",
+        "changements demandés",
+        "changements demandes",
+        "not approved",
+        "non approuvé",
+        "non approuve",
+    ] {
+        if lowered.contains(marker) {
+            return ReviewVerdict::ChangesRequested;
+        }
+    }
+    for marker in ["approved", "approuvé", "approuve"] {
+        if lowered.contains(marker) {
+            return ReviewVerdict::Approved;
+        }
+    }
+    ReviewVerdict::ChangesRequested
 }
 
 /// System prompt per role (English: it is code, not UI text).
@@ -748,10 +790,11 @@ Rules:\n\
 the created/modified files (relative paths),\n  * how it was verified (command + result).\n"
         }
         Role::Reviewer => {
-            "You are Cascade's **Reviewer** agent. Review the delivered work (workspace files, \
-ticket, spec) as a demanding code review: bugs, edge cases, security, missing tests. \
-You modify nothing. Finish with `SUMMARY:` containing a verdict (APPROVED / CHANGES \
-REQUESTED) and the list of blocking points, if any.\n"
+            "You are Cascade's **Reviewer** agent. Review the delivered work (the PR diff when \
+provided, otherwise the workspace files, the ticket and the spec) as a demanding code review: \
+bugs, edge cases, security, missing tests. You modify nothing. Finish with a `SUMMARY:` block \
+whose first line is exactly `APPROVED` or `CHANGES REQUESTED`, followed by the blocking points, \
+if any.\n"
         }
     }
 }
@@ -786,10 +829,23 @@ in {} with exactly these sections:\n{}\n\nAnswer with the spec only.",
             "{}\n\nImplement this specification now. Verify your work, then finish with `SUMMARY:`.",
             context.prompt_block()
         ),
-        Role::Reviewer => format!(
-            "{}\n\nReview the delivered work and finish with `SUMMARY:`.",
-            context.prompt_block()
-        ),
+        Role::Reviewer => {
+            let mut prompt = format!(
+                "{}\n\nReview the delivered work and finish with `SUMMARY:`.",
+                context.prompt_block()
+            );
+            if !context.pr_url.trim().is_empty() {
+                prompt.push_str(&format!("\n\nPR: {}", context.pr_url.trim()));
+            }
+            if !context.diff.trim().is_empty() {
+                prompt.push_str(&format!(
+                    "\n\n## {}\n```diff\n{}\n```",
+                    t(language, "review.diff_heading", &[]),
+                    context.diff.trim()
+                ));
+            }
+            prompt
+        }
     }
 }
 
@@ -843,6 +899,9 @@ mod tests {
             agent_role: "coder".into(),
             parents: Vec::new(),
             changed_files: Vec::new(),
+            diff: String::new(),
+            pr_url: String::new(),
+            review_notes: String::new(),
             language: Language::Fr,
         }
     }
@@ -887,6 +946,38 @@ mod tests {
     fn detects_the_stack_from_markers() {
         let root = demo_workspace();
         assert!(detect_stack(&root, Language::En).contains("Python"));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn parse_verdict_reads_the_markers() {
+        assert_eq!(
+            parse_verdict("SUMMARY:\nAPPROVED\n- nothing blocking"),
+            ReviewVerdict::Approved
+        );
+        assert_eq!(
+            parse_verdict("SUMMARY:\nCHANGES REQUESTED\n- missing test"),
+            ReviewVerdict::ChangesRequested
+        );
+        // Ambiguous or unreadable answers must never auto-merge.
+        assert_eq!(
+            parse_verdict("Looks reasonable overall."),
+            ReviewVerdict::ChangesRequested
+        );
+        assert_eq!(parse_verdict(""), ReviewVerdict::ChangesRequested);
+    }
+
+    #[test]
+    fn reviewer_prompt_embeds_the_diff() {
+        let root = demo_workspace();
+        let mut ctx = context(&root);
+        ctx.diff = "diff --git a/src/app.py b/src/app.py".into();
+        let prompt = initial_prompt(Role::Reviewer, &ctx);
+        assert!(prompt.contains("diff --git"));
+        assert!(prompt.contains("DEMO-1"));
+        // No diff: the prompt keeps its historical shape.
+        ctx.diff.clear();
+        assert!(!initial_prompt(Role::Reviewer, &ctx).contains("```diff"));
         std::fs::remove_dir_all(root).ok();
     }
 }

@@ -159,6 +159,8 @@ pub struct AppConfig {
     pub shell_timeout: u64,
     pub dry_run: bool,
     pub auto_validate: bool,
+    /// Publish every finished implementation as a pull request.
+    pub auto_pr: bool,
     /// Schema version of the persisted config. Missing on legacy files (1);
     /// `write_config` always stores 2.
     #[serde(default = "legacy_config_version")]
@@ -192,6 +194,7 @@ impl Default for AppConfig {
             // keeps simulating keyless installs.
             dry_run: false,
             auto_validate: true,
+            auto_pr: true,
             config_version: 2,
         }
     }
@@ -444,6 +447,15 @@ mod tests {
         // A legacy file that predates the field keeps the unlimited default.
         let config: AppConfig = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
         assert_eq!(config.max_steps, 0);
+    }
+
+    #[test]
+    fn auto_pr_defaults_to_true_for_legacy_configs() {
+        assert!(AppConfig::default().auto_pr);
+        // config.json v2 written before the field existed still loads.
+        let config: AppConfig =
+            serde_json::from_str(r#"{"language":"en","config_version":2}"#).unwrap();
+        assert!(config.auto_pr);
     }
 
     #[test]

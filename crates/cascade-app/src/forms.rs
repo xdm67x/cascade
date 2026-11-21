@@ -40,6 +40,7 @@ pub struct SettingsForm {
     pub temperature: Entity<InputState>,
     pub dry_run: bool,
     pub auto_validate: bool,
+    pub auto_pr: bool,
 }
 
 impl NewTicketForm {
@@ -83,6 +84,7 @@ impl SettingsForm {
             temperature: cx.new(|cx| InputState::new(window, cx).default_value("0.2")),
             dry_run: config.dry_run,
             auto_validate: config.auto_validate,
+            auto_pr: config.auto_pr,
         }
     }
 
@@ -91,6 +93,7 @@ impl SettingsForm {
         self.provider = config.provider;
         self.dry_run = config.dry_run;
         self.auto_validate = config.auto_validate;
+        self.auto_pr = config.auto_pr;
         self.model.update(cx, |state, cx| {
             state.set_value(config.model.clone(), window, cx)
         });
@@ -414,6 +417,7 @@ impl Cascade {
         let provider = self.settings.provider;
         let dry_run = self.settings.dry_run;
         let auto_validate = self.settings.auto_validate;
+        let auto_pr = self.settings.auto_pr;
         let model = self.settings.model.clone();
         let api_key = self.settings.api_key.clone();
         let api_base = self.settings.api_base.clone();
@@ -584,6 +588,16 @@ impl Cascade {
                             })),
                     )
                     .child(
+                        Switch::new("settings-auto-pr")
+                            .checked(auto_pr)
+                            .label(self.tr("settings.auto_pr"))
+                            .color(rgb(th::ACCENT))
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.settings.auto_pr = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Switch::new("settings-auto-validate")
                             .checked(auto_validate)
                             .label(self.tr("settings.auto_validate"))
@@ -648,6 +662,7 @@ impl Cascade {
         let provider = self.settings.provider;
         let dry_run = self.settings.dry_run;
         let auto_validate = self.settings.auto_validate;
+        let auto_pr = self.settings.auto_pr;
 
         self.config.update(|config| {
             config.language = language_choice;
@@ -664,6 +679,7 @@ impl Cascade {
             config.temperature = temperature;
             config.dry_run = dry_run;
             config.auto_validate = auto_validate;
+            config.auto_pr = auto_pr;
         });
         self.close_modal(cx);
         let message = t(language_choice, "settings.saved", &[]);

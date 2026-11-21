@@ -75,6 +75,12 @@ pub struct AgentContext {
     pub agent_role: String,
     pub parents: Vec<ParentContext>,
     pub changed_files: Vec<String>,
+    /// Truncated PR diff injected for the Reviewer (empty outside a review).
+    pub diff: String,
+    /// URL of the published pull request, shown to the Reviewer.
+    pub pr_url: String,
+    /// Verdict summary of the previous review, re-injected after a rejection.
+    pub review_notes: String,
     pub language: Language,
 }
 
@@ -137,6 +143,13 @@ impl AgentContext {
                 "\n{}\n{}",
                 t(language, "tool.prompt_spec", &[]),
                 self.spec.trim()
+            ));
+        }
+        if !self.review_notes.trim().is_empty() {
+            lines.push(format!(
+                "\n{}\n{}",
+                t(language, "tool.prompt_review_notes", &[]),
+                self.review_notes.trim()
             ));
         }
         lines.join("\n")

@@ -703,6 +703,31 @@ impl Cascade {
         self.orchestrator.spawn_spec(ticket_id);
     }
 
+    /// Merge the PR of the selected ticket in `Review` on a worker thread
+    /// (git/gh are blocking), then toast the outcome and reload the board.
+    pub fn merge_pr(&mut self, ticket_id: i64, cx: &mut Context<Self>) {
+        let orchestrator = self.orchestrator.clone();
+        cx.spawn(async move |this, cx| {
+            let (ok, message) = cx
+                .background_executor()
+                .spawn(async move { orchestrator.merge_ticket_pr(ticket_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.reload_board();
+                this.toast(
+                    message,
+                    if ok {
+                        ToastKind::Positive
+                    } else {
+                        ToastKind::Warning
+                    },
+                    cx,
+                );
+            });
+        })
+        .detach();
+    }
+
     pub fn accept_work(&mut self, cx: &mut Context<Self>) {
         let language = self.language();
         let Some(ticket_id) = self.selected else {
