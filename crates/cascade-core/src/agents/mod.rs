@@ -61,6 +61,22 @@ pub fn run_agent(
     context: &AgentContext,
     emit: Emit<'_>,
 ) -> AgentResult {
+    run_agent_observed(role, config, context, emit, None)
+}
+
+/// Same run, with the live progress of a real harness forwarded to `observe`.
+///
+/// `observe` is only called by the harness path (at most every 400 ms and once
+/// at the end). The Dry-Run simulation emits no tick: every simulated step is
+/// already a log line, and the orchestrator counts its steps from that stream —
+/// a second, coarser counter on top of it would only make the card jump.
+pub fn run_agent_observed(
+    role: Role,
+    config: &AppConfig,
+    context: &AgentContext,
+    emit: Emit<'_>,
+    observe: Option<&dyn Fn(&harness::HarnessTick)>,
+) -> AgentResult {
     if !context.workspace.exists() {
         emit(
             "error",
@@ -79,7 +95,7 @@ pub fn run_agent(
             Role::Architect | Role::Implementer => dry_dev(role, context, emit),
         }
     } else {
-        harness_agent(role, config, context, emit)
+        harness_agent(role, config, context, emit, observe)
     };
     let mut files = result.changed_files.clone();
     files.sort();
@@ -96,13 +112,14 @@ fn harness_agent(
     config: &AppConfig,
     context: &AgentContext,
     emit: Emit<'_>,
+    observe: Option<&dyn Fn(&harness::HarnessTick)>,
 ) -> AgentResult {
     let prompt = format!(
         "{}\n\n{}",
         system_prompt(role),
         initial_prompt(role, context)
     );
-    let run = harness::run_prompt(
+    let run = harness::run_prompt_observed(
         config,
         &context.workspace,
         &prompt,
@@ -110,6 +127,7 @@ fn harness_agent(
         role,
         context.language,
         emit,
+        observe,
     );
     if !run.ok {
         return AgentResult::failed(
