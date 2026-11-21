@@ -107,6 +107,7 @@ fn harness_agent(
         &context.workspace,
         &prompt,
         harness::HarnessMode::Execute,
+        role,
         context.language,
         emit,
     );
