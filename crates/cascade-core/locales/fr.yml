@@ -48,6 +48,8 @@
 "drawer.delete_body": "{code} et ses dépendances seront définitivement supprimés."
 "drawer.delete_title": "Supprimer le ticket ?"
 "drawer.delete_tooltip": "Supprimer"
+"drawer.delete_failed": "Suppression impossible — le ticket est conservé"
+"drawer.deleting_tooltip": "Suppression en cours…"
 "drawer.dep_hint": "La validation refuse tout cycle de dépendances."
 "drawer.dependencies": "{count} dépendance(s)"
 "drawer.deps_label": "Dépendances (doit attendre la fin de…)"

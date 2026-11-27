@@ -3,6 +3,7 @@
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 
@@ -65,13 +66,30 @@ impl Cascade {
             );
         }
         let id = ticket.id;
+        // A running agent owns the worktree, and a deletion in flight must not
+        // be started twice: the trash is disabled and says why.
+        let agent_active = self.flow.active.contains(&id);
+        let deleting = self.deleting_tickets.contains(&id);
+        let delete_tooltip = if agent_active {
+            self.tr("state.ticket_locked")
+        } else if deleting {
+            self.tr("drawer.deleting_tooltip")
+        } else {
+            self.tr("drawer.delete_tooltip")
+        };
         actions = actions
             .child(
-                icon_button("drawer-delete", IconName::Trash, th::FAINT, cx).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.open_modal(crate::app::Modal::ConfirmDelete(id), cx);
-                    },
-                )),
+                icon_button("drawer-delete", IconName::Trash, th::FAINT, cx)
+                    .disabled(agent_active || deleting)
+                    .tooltip(delete_tooltip)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.flow.active.contains(&id) {
+                            let message = this.tr("state.ticket_locked");
+                            this.toast(message, crate::app::ToastKind::Warning, cx);
+                        } else {
+                            this.open_modal(crate::app::Modal::ConfirmDelete(id), cx);
+                        }
+                    })),
             )
             .child(
                 icon_button("drawer-close", IconName::X, th::MUTED, cx)
@@ -346,6 +364,44 @@ impl Cascade {
             None
         };
 
+        // Persistent until the selection changes: the toast is gone after a few
+        // seconds, the ticket and its worktree are still there.
+        let delete_error_note = self
+            .delete_error
+            .as_ref()
+            .filter(|(failed_id, _)| *failed_id == ticket.id)
+            .map(|(_, message)| {
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(6.0))
+                    .child(
+                        div().pt(px(1.0)).child(
+                            Icon::new(IconName::TriangleAlert)
+                                .size(px(12.0))
+                                .text_color(rgb(th::DANGER)),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(th::DANGER_TEXT))
+                                    .child(self.tr("drawer.delete_failed")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.8))
+                                    .text_color(rgb(th::DANGER_TEXT))
+                                    .child(message.clone()),
+                            ),
+                    )
+            });
+
         let spec_refresh_note = if self.spec_refresh_pending {
             Some(
                 div()
@@ -391,6 +447,9 @@ impl Cascade {
             );
 
         if let Some(note) = spec_refresh_note {
+            panel = panel.child(note);
+        }
+        if let Some(note) = delete_error_note {
             panel = panel.child(note);
         }
 

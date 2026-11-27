@@ -92,10 +92,51 @@ fn truncate_chars(message: &str, limit: usize) -> String {
     message.chars().take(limit).collect()
 }
 
+/// Outcome of a successful [`Orchestrator::delete_ticket`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TicketDeletion {
+    /// Code of the ticket that was deleted (empty when it was already gone).
+    pub code: String,
+    /// True when a worktree checkout was actually removed from disk.
+    pub worktree_removed: bool,
+}
+
+/// Why [`Orchestrator::delete_ticket`] left the ticket untouched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TicketDeleteError {
+    /// An agent is executing the ticket: deleting it would pull its worktree
+    /// from under the worker.
+    Busy,
+    /// The database or git refused; the message is already translated.
+    Failed(String),
+}
+
+/// Reservation of a ticket id in `Orchestrator::deleting`, released on drop so
+/// every exit path of a deletion (error, panic) frees the ticket.
+struct DeletionGuard<'a> {
+    orchestrator: &'a Orchestrator,
+    ticket_id: i64,
+}
+
+impl Drop for DeletionGuard<'_> {
+    fn drop(&mut self) {
+        let mut deleting = self
+            .orchestrator
+            .deleting
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        deleting.remove(&self.ticket_id);
+    }
+}
+
 pub struct Orchestrator {
     db: Arc<Database>,
     state: Mutex<FlowState>,
+    /// Tickets with a live worker. Lock order: `active`, then `deleting`.
     active: Mutex<BTreeSet<i64>>,
+    /// Tickets being deleted. A worker may not start on one of them; the check
+    /// is made while holding `active`, which closes the race with the flow loop.
+    deleting: Mutex<BTreeSet<i64>>,
     /// Live progress overlay for [`Orchestrator::agents`]; empty when idle.
     runtime: Mutex<BTreeMap<i64, AgentRun>>,
     stop: Arc<AtomicBool>,
@@ -112,6 +153,7 @@ impl Orchestrator {
             db,
             state: Mutex::new(FlowState::default()),
             active: Mutex::new(BTreeSet::new()),
+            deleting: Mutex::new(BTreeSet::new()),
             runtime: Mutex::new(BTreeMap::new()),
             stop: Arc::new(AtomicBool::new(false)),
             planning: Arc::new(AtomicBool::new(false)),
@@ -494,18 +536,25 @@ impl Orchestrator {
             .lock()
             .map(|value| value.clone())
             .unwrap_or_default();
-        self.launch(ticket_id, run_id, project);
+        if !self.launch(ticket_id, run_id, project) {
+            return (false, t(language, "flow.ticket_busy", &[]));
+        }
         (
             true,
             t(language, "flow.ticket_launched", &[("code", &ticket.code)]),
         )
     }
 
-    fn launch(self: &Arc<Self>, ticket_id: i64, run_id: String, project: Project) {
+    /// Start a worker for `ticket_id`; false when the ticket is already active
+    /// or being deleted. The deletion check happens while `active` is held, so
+    /// a ticket cannot slip in between [`Orchestrator::delete_ticket`]'s
+    /// reservation and a concurrent launch.
+    fn launch(self: &Arc<Self>, ticket_id: i64, run_id: String, project: Project) -> bool {
         {
             let mut active = self.active.lock().expect("active set poisoned");
-            if !active.insert(ticket_id) {
-                return;
+            let deleting = self.deleting.lock().expect("deleting set poisoned");
+            if deleting.contains(&ticket_id) || !active.insert(ticket_id) {
+                return false;
             }
         }
         let orchestrator = self.clone();
@@ -523,6 +572,7 @@ impl Orchestrator {
                 orchestrator.track_end(ticket_id);
             })
             .expect("failed to spawn a ticket worker");
+        true
     }
 
     // ------------------------------------------------------------------ //
@@ -588,9 +638,10 @@ impl Orchestrator {
                     .lock()
                     .map(|value| value.clone())
                     .unwrap_or_default();
-                self.launch(ticket_id, run_id, project.clone());
-                launched += 1;
-                free -= 1;
+                if self.launch(ticket_id, run_id, project.clone()) {
+                    launched += 1;
+                    free -= 1;
+                }
             }
             let active_count = self.active.lock().map(|active| active.len()).unwrap_or(0);
             if active_count == 0 {
@@ -1516,6 +1567,47 @@ impl Orchestrator {
         ));
     }
 
+    /// Delete a ticket and its worktree unless an agent is executing it.
+    ///
+    /// The ticket is reserved in `deleting` while `active` is still held, so
+    /// the flow loop (or `run_ticket`) can no longer start a worker on it for
+    /// the whole deletion. The reservation is released on every path. This is
+    /// blocking (`git worktree remove`): call it off the UI thread.
+    pub fn delete_ticket(&self, ticket_id: i64) -> Result<TicketDeletion, TicketDeleteError> {
+        let _guard = {
+            let active = self.active.lock().expect("active set poisoned");
+            if active.contains(&ticket_id) {
+                return Err(TicketDeleteError::Busy);
+            }
+            let mut deleting = self.deleting.lock().expect("deleting set poisoned");
+            deleting.insert(ticket_id);
+            DeletionGuard {
+                orchestrator: self,
+                ticket_id,
+            }
+        };
+        let code = self
+            .db
+            .get_ticket(ticket_id)
+            .map_err(|error| TicketDeleteError::Failed(error.to_string()))?
+            .map(|ticket| ticket.code)
+            .unwrap_or_default();
+        let worktree_removed = self
+            .db
+            .delete_ticket(ticket_id)
+            .map_err(|error| TicketDeleteError::Failed(error.to_string()))?;
+        Ok(TicketDeletion {
+            code,
+            worktree_removed,
+        })
+    }
+
+    /// Make `ticket_id` look active without running anything (tests only).
+    #[cfg(test)]
+    fn mark_active(&self, ticket_id: i64) {
+        self.active.lock().unwrap().insert(ticket_id);
+    }
+
     pub fn is_active(&self, ticket_id: i64) -> bool {
         self.active
             .lock()
@@ -1721,6 +1813,97 @@ mod tests {
             "ghost agents survived stop_flow: {:?}",
             orchestrator.agents(None).agents
         );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn deleting_an_active_ticket_is_refused() {
+        let (home, db, project, _foreign) = fixture("delete-active");
+        let ticket = db
+            .create_ticket(Some(project.id), "Busy", "intent", Status::Architecture, "")
+            .unwrap();
+        let orchestrator = Orchestrator::new(db.clone());
+        orchestrator.mark_active(ticket.id);
+
+        assert_eq!(
+            orchestrator.delete_ticket(ticket.id),
+            Err(TicketDeleteError::Busy)
+        );
+        assert!(db.get_ticket(ticket.id).unwrap().is_some());
+        assert!(
+            orchestrator.deleting.lock().unwrap().is_empty(),
+            "a refused deletion reserves nothing"
+        );
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_ticket_being_deleted_cannot_be_started() {
+        let (home, db, project, _foreign) = fixture("delete-reserved");
+        let ticket = db
+            .create_ticket(
+                Some(project.id),
+                "Reserved",
+                "intent",
+                Status::Architecture,
+                "",
+            )
+            .unwrap();
+        let orchestrator = Orchestrator::new(db.clone());
+        // What `delete_ticket` holds while git works.
+        orchestrator.deleting.lock().unwrap().insert(ticket.id);
+
+        let (started, message) = orchestrator.run_ticket(ticket.id);
+        assert!(!started);
+        assert_eq!(message, t(Language::En, "flow.ticket_busy", &[]));
+        assert!(
+            !orchestrator.launch(ticket.id, "run".into(), project.clone()),
+            "the flow loop path refuses it too"
+        );
+        assert!(!orchestrator.is_active(ticket.id));
+
+        // Once the reservation is gone the ticket runs again.
+        orchestrator.deleting.lock().unwrap().remove(&ticket.id);
+        let (started, message) = orchestrator.run_ticket(ticket.id);
+        assert!(started, "{message}");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && orchestrator.is_active(ticket.id) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_failed_deletion_releases_its_reservation() {
+        let (home, db, project, _foreign) = fixture("delete-release");
+        let repo = PathBuf::from(&project.path);
+        worktrees::init_repository(&repo, Language::En).unwrap();
+        let ticket = db
+            .create_ticket(Some(project.id), "Locked", "intent", Status::Backlog, "")
+            .unwrap();
+        let info =
+            worktrees::ensure_worktree(&project, db.paths(), &ticket.code, None, Language::En)
+                .unwrap();
+        let target = info.path.display().to_string();
+        assert_eq!(
+            worktrees::git(&["worktree", "lock", target.as_str()], &repo).0,
+            0
+        );
+
+        let orchestrator = Orchestrator::new(db.clone());
+        assert!(matches!(
+            orchestrator.delete_ticket(ticket.id),
+            Err(TicketDeleteError::Failed(_))
+        ));
+        assert!(
+            orchestrator.deleting.lock().unwrap().is_empty(),
+            "the reservation is released after a failure"
+        );
+        assert!(db.get_ticket(ticket.id).unwrap().is_some());
+
+        worktrees::git(&["worktree", "unlock", target.as_str()], &repo);
+        assert!(orchestrator.delete_ticket(ticket.id).is_ok());
+        assert!(orchestrator.deleting.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(home);
     }
 
