@@ -17,6 +17,7 @@ pub mod pull_requests;
 pub mod theme;
 pub mod worktrees;
 
+pub use agents::model_catalog::{list_models, CatalogSource, ModelCatalog, ModelOption};
 pub use agent_status::{
     harness_slots, merge_changed_files, orchestrator_progress, phase_position, AgentBoard,
     AgentProgress, AgentState, HarnessSlot, OrchestratorProgress, OrchestratorTask, ALL_PHASES,

@@ -53,7 +53,8 @@ An absent, empty or whitespace-only entry means "use the default model of the ha
 The slots map onto the phase roles (`Role::Orchestrator` → planning, `Role::Architect` →
 architecture, `Role::Implementer` → implementation, `Role::Reviewer` → review); the values
 are forwarded verbatim to the CLI (as `--model <value>`, or as `{model}` in a custom
-command) and are never validated against `Harness::model_suggestions`.
+command) and are never validated against any list: the models offered by Settings are a
+shortcut, not a whitelist.
 
 That whole path — persisted config → `model_for` → command line → real process — is pinned by
 the integration suite `crates/cascade-core/tests/agent_models.rs`: it drives a `Custom` harness
@@ -63,9 +64,9 @@ phase's model.
 
 The **Settings** dialog edits these overrides directly: one editable field per phase
 (Planning, Architecture, Implementation, Review), each with a narrow dropdown that offers
-"Default model", the suggestions of the selected harness — resolved through
+"Default model", the models **listed by the selected harness itself** — resolved through
 `AppConfig::resolved_harness()` when the harness is `Auto` — and the values already typed for
-the other phases. The list is a shortcut, not a constraint: any identifier can be typed, and
+the other phases (see [Model lists](#model-lists)). The list is a shortcut, not a constraint: any identifier can be typed, and
 picking one never changes the harness. The kit's delegate-backed `Combobox` cannot hold a
 free-text value, so a row is composed from `Input` + a `select_field` trigger + a
 `DropdownMenu` of `PopupMenuItem`s — no new widget file. `MODEL_ROLES` in `forms.rs` is the
@@ -191,6 +192,35 @@ files. Implementation and review runs are allowed to write; the **planning** run
 ⚙ **Settings** → **Language** → **Harness** (or a custom command). The external agent brings its
 own model, credentials and tools: Cascade stores no API key.
 
+### Model lists
+
+Opening Settings (and changing the harness inside the dialog) asks the harness which models it
+offers, on a background thread (`agents/model_catalog.rs`, 20 s timeout). **No prompt is ever
+sent**: each mechanism only lists models, so it consumes no token. The CLI runs in a neutral
+temporary directory with `CI=1` and `NO_COLOR=1`; its stdin is closed, then the process is
+killed and reaped on every path.
+
+| Harness       | How the list is obtained                                                                 | Id written in the field (`--model`) |
+| ------------- | ---------------------------------------------------------------------------------------- | ----------------------------------- |
+| Claude Code   | `claude -p --input-format stream-json --output-format stream-json --verbose`, one `initialize` control request on stdin; the `models` of the `control_response` (hook lines ignored, `default` skipped) | the model `value` (`opus`, `sonnet`, `claude-fable-5-2[1m]`…) |
+| Hermes Agent  | `hermes acp` (JSON-RPC over stdio): `initialize`, then `session/new`; `result.models.availableModels` | `provider:model` (`openrouter:anthropic/claude-sonnet-5.5`): accepted by `hermes --model`, whose startup route splits a known provider before the colon |
+| Pi            | `pi --list-models` (columns `provider model context max-out …`)                          | `provider/model`, the form `pi --model` documents (no `--provider` needed) |
+| OpenCode      | `opencode models` (one `provider/model` per line)                                        | `provider/model`                    |
+| Custom        | no list: free text                                                                       | whatever the command expects        |
+
+The OpenCode parser is only covered by a fixture-based test: the CLI is not installed on the
+development machine, so its live behaviour is unverified.
+
+- **Fallback**: a missing binary, a timeout, an unreadable or empty answer never fails the
+  dialog; it falls back to the static `Harness::model_suggestions` and the menu shows a
+  disabled "List unavailable: <reason>" line.
+- **Session cache**: each harness is queried once per session; the menu shows a disabled
+  "Loading models…" line meanwhile. A result for a harness that is no longer selected only
+  fills the cache.
+- **Refresh**: the last menu item clears the cache of the harness and asks it again.
+- Past 15 models, the text typed in the phase field narrows the menu (case-insensitive
+  substring), and the menu scrolls. The value stays free text.
+
 ---
 
 ## Agent status
@@ -239,6 +269,7 @@ crates/cascade-core/            UI-agnostic engine (no GPUI dependency)
   agent_status.rs               progress vocabulary (AgentState, AgentBoard) + pure aggregations
   agents/
     harness.rs                  Claude Code / Hermes / Pi / OpenCode / custom runner
+    model_catalog.rs            models listed by each harness (no prompt), static fallback
     planner.rs                  orchestrator: brief -> dependency-linked tickets (JSON)
     tools.rs                    ticket context + workspace tree for the Dry-Run
   orchestrator.rs               feature planning + thread-based flow: parallelism, live logs,
@@ -328,8 +359,10 @@ parity, interpolation, status labels), agent tools sandboxing, the planner (JSON
 forward dependencies refused, dry-run split and dependency links persisted as backlog tickets),
 harness command construction and shell quoting, live harness ticks (elapsed time, line count,
 files visible before the process exits, empty list on a failing `git status`), the per-phase model
-menu of the Settings dialog (harness order, cross-phase reuse, deduplication, no
-self-suggestion), harness command construction (per-phase `--model` propagation and `{model}`
+menu of the Settings dialog (harness order, labels, cross-phase reuse, deduplication, no
+self-suggestion, filtering), the model catalog (parsers for the four harnesses on hand-written
+fixtures; fake `sh` harnesses for valid, unreadable, silent and oversized output; static
+fallback), harness command construction (per-phase `--model` propagation and `{model}`
 quoting) and shell quoting, dry-run agents, the pull request lifecycle (local merge, conflict abort,
 truncated review diff, verdict parsing),
 the in-memory agent board (a running ticket exposed with a growing step counter and its last log,

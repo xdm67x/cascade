@@ -1196,6 +1196,7 @@ impl Cascade {
             let config = self.config.get();
             self.settings.load(&config, window, cx);
             self.settings_loaded = true;
+            self.ensure_catalog(cx);
         }
         let (title, subtitle, width) = match &modal {
             Modal::NewTask => (self.tr("task.title"), self.tr("task.subtitle"), 640.0),

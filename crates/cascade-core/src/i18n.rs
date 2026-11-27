@@ -178,7 +178,12 @@ mod tests {
             out
         }
 
-        let expected: [(&str, &[&str]); 2] = [
+        let expected: [(&str, &[&str]); 7] = [
+            ("settings.models_unavailable", &["error"]),
+            ("settings.models_source", &["harness"]),
+            ("models.error_missing", &["program"]),
+            ("models.error_spawn", &["program", "error"]),
+            ("models.error_timeout", &["seconds"]),
             ("harness.running_model", &["harness", "model", "program"]),
             ("harness.model_required", &["phase", "model"]),
         ];

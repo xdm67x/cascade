@@ -6,6 +6,7 @@
 //! [`AgentResult`] persisted by the caller.
 
 pub mod harness;
+pub mod model_catalog;
 pub mod planner;
 pub mod tools;
 

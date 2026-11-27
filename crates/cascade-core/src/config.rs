@@ -22,7 +22,7 @@ use crate::models::Role;
 /// `Auto` picks the first one found on `PATH`, in the order Claude Code,
 /// OpenCode, Pi, Hermes. There is no built-in fallback any more: when nothing
 /// is installed the app runs in Dry-Run.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Harness {
     #[default]
@@ -87,10 +87,13 @@ impl Harness {
         }
     }
 
-    /// Models proposed by the Settings combobox for this harness.
+    /// Static fallback list of models for this harness.
     ///
-    /// Purely indicative: the value typed by the user is forwarded verbatim to
-    /// the CLI and is never validated against this list.
+    /// The Settings dialog asks the harness itself
+    /// ([`crate::agents::model_catalog::list_models`]) and only uses this list
+    /// when that listing is impossible (binary missing, timeout, unreadable or
+    /// empty answer). Purely indicative: the value typed by the user is
+    /// forwarded verbatim to the CLI and is never validated against any list.
     pub fn model_suggestions(self) -> &'static [&'static str] {
         match self {
             Harness::Claude => &["opus", "sonnet", "haiku"],
