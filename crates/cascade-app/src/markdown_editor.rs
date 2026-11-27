@@ -271,6 +271,7 @@ impl MarkdownEditor {
         window.refresh();
     }
 
+    #[allow(dead_code)] // accesseur public, non consommé par le drawer
     pub fn mode(&self) -> EditorMode {
         self.mode
     }
