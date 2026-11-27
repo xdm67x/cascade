@@ -641,8 +641,7 @@ mod tests {
             harness: Harness::Claude,
             ..AppConfig::default()
         };
-        let (_, plan) =
-            command_for(&config, "plan", HarnessMode::Plan, Role::Orchestrator).unwrap();
+        let (_, plan) = command_for(&config, "plan", HarnessMode::Plan, Role::Orchestrator).unwrap();
         assert!(plan.contains(&"--allowedTools".to_string()));
         assert!(!plan.contains(&"--dangerously-skip-permissions".to_string()));
 
@@ -743,13 +742,9 @@ mod tests {
         ];
         for (harness, model) in cases {
             let config = config_with_model(harness, Role::Implementer, model);
-            let (program, args) = command_for(
-                &config,
-                "do the work",
-                HarnessMode::Execute,
-                Role::Implementer,
-            )
-            .unwrap();
+            let (program, args) =
+                command_for(&config, "do the work", HarnessMode::Execute, Role::Implementer)
+                    .unwrap();
             assert_model_flag(&args, model);
             assert!(
                 args.contains(&"do the work".to_string()),
@@ -759,13 +754,8 @@ mod tests {
 
         // `opencode run` takes the prompt positionally: the flag comes first.
         let config = config_with_model(Harness::Opencode, Role::Implementer, "m");
-        let (_, args) = command_for(
-            &config,
-            "do the work",
-            HarnessMode::Execute,
-            Role::Implementer,
-        )
-        .unwrap();
+        let (_, args) =
+            command_for(&config, "do the work", HarnessMode::Execute, Role::Implementer).unwrap();
         let flag = args.iter().position(|arg| arg == "--model").unwrap();
         let prompt = args.iter().position(|arg| arg == "do the work").unwrap();
         assert!(flag < prompt, "{args:?}");
@@ -788,7 +778,8 @@ mod tests {
     #[test]
     fn plan_mode_forwards_the_planning_model() {
         let config = config_with_model(Harness::Claude, Role::Orchestrator, "opus");
-        let (_, args) = command_for(&config, "p", HarnessMode::Plan, Role::Orchestrator).unwrap();
+        let (_, args) =
+            command_for(&config, "p", HarnessMode::Plan, Role::Orchestrator).unwrap();
         assert_model_flag(&args, "opus");
         // The model flag is appended last, after the read-only allow-list.
         assert_eq!(args[args.len() - 2..], ["--model", "opus"]);
@@ -854,8 +845,7 @@ mod tests {
 
         // Whitespace-only entries are "use the harness default", not a model.
         let blank = config_with_model(Harness::Claude, Role::Implementer, "   ");
-        let (_, args) =
-            command_for(&blank, prompt, HarnessMode::Execute, Role::Implementer).unwrap();
+        let (_, args) = command_for(&blank, prompt, HarnessMode::Execute, Role::Implementer).unwrap();
         assert!(!args.contains(&"--model".to_string()), "{args:?}");
     }
 
@@ -899,11 +889,7 @@ mod tests {
             HarnessMode::Execute,
             Role::Implementer,
             crate::i18n::Language::En,
-            &|level, message| {
-                emitted
-                    .borrow_mut()
-                    .push((level.to_string(), message.to_string()))
-            },
+            &|level, message| emitted.borrow_mut().push((level.to_string(), message.to_string())),
         );
         assert!(!run.ok);
         let error = run.error.unwrap_or_default();
@@ -937,10 +923,7 @@ mod tests {
         let (_, args) =
             command_for(&config, "go", HarnessMode::Execute, Role::Implementer).unwrap();
         assert_eq!(args, vec!["-c".to_string(), "agent 'go'".to_string()]);
-        assert_eq!(
-            model_in_use(&config, Harness::Custom, Role::Implementer),
-            None
-        );
+        assert_eq!(model_in_use(&config, Harness::Custom, Role::Implementer), None);
     }
 
     #[test]
@@ -1002,11 +985,7 @@ mod tests {
             HarnessMode::Execute,
             Role::Implementer,
             crate::i18n::Language::En,
-            &|level, message| {
-                emitted
-                    .borrow_mut()
-                    .push((level.to_string(), message.to_string()))
-            },
+            &|level, message| emitted.borrow_mut().push((level.to_string(), message.to_string())),
         );
         assert!(run.ok, "harness failed: {:?}", run.error);
         let emitted = emitted.into_inner();
@@ -1019,10 +998,7 @@ mod tests {
         assert!(step.contains("Harness"), "{step}");
         // A custom template without `{model}` must not advertise one.
         config.harness_command = "echo {prompt}".into();
-        assert_eq!(
-            model_in_use(&config, Harness::Custom, Role::Implementer),
-            None
-        );
+        assert_eq!(model_in_use(&config, Harness::Custom, Role::Implementer), None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
