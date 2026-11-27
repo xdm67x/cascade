@@ -440,21 +440,58 @@ impl Cascade {
             .child(Input::new(&title_input))
             .child(section_label(self.tr("drawer.intent")))
             .child(Textarea::new(&intent_input).h(px(64.0)))
-            .child(section_label(self.tr("drawer.spec")))
-            .child(div().h(px(380.0)).child(markdown_editor(&editor, language)));
+            .child(section_label(self.tr("drawer.spec")));
 
+        // Editor, notes and actions form one block: the editor sizes itself
+        // (toolbar + surface), so no fixed-height wrapper can clip it or let it
+        // spill over the buttons. Every child is separated by the same 8 px.
+        let mut spec_block = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .w_full()
+            .min_w(px(0.0))
+            .child(
+                div()
+                    .w_full()
+                    .min_w(px(0.0))
+                    .flex_shrink_0()
+                    .child(markdown_editor(&editor, language)),
+            );
         if let Some(note) = spec_refresh_note {
-            panel = panel.child(note);
+            spec_block = spec_block.child(note);
         }
         if let Some(note) = delete_error_note {
-            panel = panel.child(note);
+            spec_block = spec_block.child(note);
         }
 
-        panel = panel.child(
+        // Unsaved changes promote « Enregistrer » to the primary style.
+        let spec_dirty = self.drawer_editor.read(cx).is_dirty(cx);
+        let save_button = if spec_dirty {
+            primary_button(
+                "save-spec",
+                self.tr("common.save"),
+                Some(IconName::Save),
+                cx,
+            )
+        } else {
+            ghost_button(
+                "save-spec",
+                self.tr("common.save"),
+                Some(IconName::Save),
+                cx,
+            )
+        };
+
+        spec_block = spec_block.child(
             div()
                 .flex()
                 .items_center()
+                .justify_between()
                 .gap(px(8.0))
+                .w_full()
+                .min_w(px(0.0))
+                .pt(px(2.0))
                 .child(
                     ghost_button(
                         "reload-form",
@@ -467,19 +504,12 @@ impl Cascade {
                         cx.listener(|this, _, window, cx| this.reload_drawer_form(window, cx)),
                     ),
                 )
-                .child(div().flex_1())
-                .child(
-                    ghost_button(
-                        "save-spec",
-                        self.tr("common.save"),
-                        Some(IconName::Save),
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.save_ticket(cx);
-                    })),
-                ),
+                .child(save_button.on_click(cx.listener(|this, _, _, cx| {
+                    this.save_ticket(cx);
+                }))),
         );
+
+        panel = panel.child(spec_block);
 
         panel = panel.child(divider());
         panel = panel.child(section_label(self.tr("drawer.deps_label")));
