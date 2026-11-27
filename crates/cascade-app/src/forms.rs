@@ -9,13 +9,15 @@
 //! built from [`select_field`], [`DropdownMenu`] and [`PopupMenuItem`]: the
 //! same pieces as the harness and language pickers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
+use cascade_core::agents::model_catalog::{list_models, CatalogSource, ModelCatalog, ModelOption};
 use cascade_core::config::{AgentModels, AppConfig, Harness};
 use cascade_core::i18n::{t, Language};
 use cascade_core::models::{Role, Status};
@@ -55,7 +57,23 @@ const MODEL_ROLES: [Role; 4] = [
     Role::Reviewer,
 ];
 
+/// Above this many models the menu is narrowed by the text of the phase field.
+const FILTER_THRESHOLD: usize = 15;
+/// Upper bound of model rows drawn in one menu (the filter reveals the rest).
+const MAX_MENU_MODELS: usize = 200;
+
+/// Models of one harness for this session.
+#[derive(Clone)]
+pub enum CatalogState {
+    Loading,
+    Ready(Arc<ModelCatalog>),
+}
+
 pub struct SettingsForm {
+    /// Per-harness model lists, kept for the whole session (cleared by the
+    /// "Refresh" menu item). A result for a harness that is no longer selected
+    /// only fills this cache: the display is derived from the current harness.
+    pub catalogs: HashMap<Harness, CatalogState>,
     pub language: Language,
     pub harness: Harness,
     pub harness_command: Entity<InputState>,
@@ -104,6 +122,7 @@ impl SettingsForm {
     pub fn new(window: &mut Window, cx: &mut Context<Cascade>) -> SettingsForm {
         let config = AppConfig::default();
         SettingsForm {
+            catalogs: HashMap::new(),
             language: config.language,
             harness: config.harness,
             harness_command: cx.new(|cx| InputState::new(window, cx)),
@@ -150,7 +169,54 @@ impl Cascade {
         let config = self.config.get();
         self.settings.load(&config, window, cx);
         self.modal = Some(crate::app::Modal::Settings);
+        self.ensure_catalog(cx);
         cx.notify();
+    }
+
+    /// Concrete harness whose models the dialog lists: the selected one, or
+    /// the one `Auto` would run. `None` for a custom command (free text) and
+    /// when `Auto` finds nothing installed. Choosing a model never rewrites
+    /// the harness of the session.
+    fn catalog_harness(&self) -> Option<Harness> {
+        match self.settings.harness {
+            Harness::Auto => self.config.get().resolved_harness(),
+            Harness::Custom => None,
+            other => Some(other),
+        }
+        .filter(|harness| !matches!(harness, Harness::Auto | Harness::Custom))
+    }
+
+    /// Start loading the models of the current harness unless they are cached
+    /// or already loading. Cheap: called on every dialog open and harness change.
+    pub fn ensure_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(harness) = self.catalog_harness() else {
+            return;
+        };
+        if self.settings.catalogs.contains_key(&harness) {
+            return;
+        }
+        self.settings.catalogs.insert(harness, CatalogState::Loading);
+        let language = self.language();
+        cx.spawn(async move |this, cx| {
+            let catalog = cx
+                .background_executor()
+                .spawn(async move { list_models(harness, language) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings
+                    .catalogs
+                    .insert(harness, CatalogState::Ready(Arc::new(catalog)));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// "Refresh": forget the cached list of `harness` and ask it again.
+    pub fn refresh_catalog(&mut self, harness: Harness, cx: &mut Context<Self>) {
+        self.settings.catalogs.remove(&harness);
+        self.ensure_catalog(cx);
     }
 
     // ------------------------------------------------------------------ //
@@ -470,18 +536,35 @@ impl Cascade {
         // dialog is already offered to the other phases and the checked mark
         // reflects what the field shows right now.
         let models = self.settings.models.clone();
-        // `Auto` is resolved against the saved config: choosing a model never
-        // rewrites the harness of the session, it only picks the suggestion
-        // list that Auto would run.
-        let suggestion_harness = if harness == Harness::Auto {
-            self.config
-                .get()
-                .resolved_harness()
-                .unwrap_or(Harness::Auto)
-        } else {
-            harness
+        // The list comes from the harness itself (see `ensure_catalog`).
+        let catalog_harness = self.catalog_harness();
+        let catalog: Option<Arc<ModelCatalog>> = catalog_harness
+            .and_then(|harness| self.settings.catalogs.get(&harness))
+            .and_then(|state| match state {
+                CatalogState::Ready(catalog) => Some(catalog.clone()),
+                CatalogState::Loading => None,
+            });
+        let loading = catalog_harness.is_some() && catalog.is_none();
+        let ui_language = self.language();
+        let models_loading = self.tr("settings.models_loading");
+        let models_refresh = self.tr("settings.models_refresh");
+        let models_source = match (&catalog, catalog_harness) {
+            (Some(catalog), Some(harness)) if catalog.source == CatalogSource::Live => Some(t(
+                ui_language,
+                "settings.models_source",
+                &[("harness", harness.label())],
+            )),
+            _ => None,
         };
-        let suggestions = suggestion_harness.model_suggestions();
+        let unavailable = catalog.as_ref().and_then(|catalog| {
+            catalog.error.as_ref().map(|error| {
+                t(
+                    ui_language,
+                    "settings.models_unavailable",
+                    &[("error", error.as_str())],
+                )
+            })
+        });
         let model_default = self.tr("settings.model_default");
         let model_choose = self.tr("settings.model_choose");
 
@@ -493,6 +576,10 @@ impl Cascade {
             let default_label = model_default.clone();
             let fields = models.clone();
             let view = cx.entity().downgrade();
+            let catalog = catalog.clone();
+            let models_loading = models_loading.clone();
+            let models_refresh = models_refresh.clone();
+            let unavailable = unavailable.clone();
 
             let trigger = select_field(model_trigger_id(role), &model_choose, "", cx)
                 .w(px(40.0))
@@ -505,8 +592,12 @@ impl Cascade {
                         fields[slot].read(cx).value().trim().to_string()
                     });
                     let current = typed[index].clone();
-                    let entries = model_menu_values(suggestions, &typed, index);
-                    let mut menu = menu.min_w(px(260.0));
+                    let listed: &[ModelOption] = catalog
+                        .as_ref()
+                        .map(|catalog| catalog.models.as_slice())
+                        .unwrap_or(&[]);
+                    let entries = model_menu_values(listed, &typed, index);
+                    let mut menu = menu.min_w(px(260.0)).max_h(px(360.0)).scrollable(true);
 
                     let clear_input = menu_input.clone();
                     let clear_view = view.clone();
@@ -524,13 +615,20 @@ impl Cascade {
                             }),
                     );
 
-                    for value in &entries {
+                    if loading {
+                        menu = menu
+                            .item(PopupMenuItem::new(models_loading.clone()).disabled(true));
+                    } else if let Some(message) = &unavailable {
+                        menu = menu.item(PopupMenuItem::new(message.clone()).disabled(true));
+                    }
+
+                    for entry in &entries {
                         let pick_input = menu_input.clone();
                         let pick_view = view.clone();
-                        let pick = value.clone();
+                        let pick = entry.value.clone();
                         menu = menu.item(
-                            PopupMenuItem::new(value.clone())
-                                .checked(&current == value)
+                            PopupMenuItem::new(entry.label.clone())
+                                .checked(current == entry.value)
                                 .on_click(move |_, window, cx: &mut App| {
                                     set_model_value(
                                         &pick_view,
@@ -540,6 +638,18 @@ impl Cascade {
                                         cx,
                                     );
                                 }),
+                        );
+                    }
+                    if let Some(harness) = catalog_harness {
+                        let refresh_view = view.clone();
+                        menu = menu.item(PopupMenuItem::separator()).item(
+                            PopupMenuItem::new(models_refresh.clone()).on_click(
+                                move |_, _window, cx: &mut App| {
+                                    let _ = refresh_view.update(cx, |this, cx| {
+                                        this.refresh_catalog(harness, cx);
+                                    });
+                                },
+                            ),
                         );
                     }
                     menu
@@ -585,6 +695,7 @@ impl Cascade {
                         .on_click(move |_, _window, cx: &mut App| {
                             let _ = view.update(cx, |this, cx| {
                                 this.settings.harness = option;
+                                this.ensure_catalog(cx);
                                 cx.notify();
                             });
                         }),
@@ -651,6 +762,12 @@ impl Cascade {
                     .text_color(rgb(th::FAINT))
                     .child(self.tr("settings.models_hint")),
             )
+            .children(models_source.map(|source| {
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(th::FAINT))
+                    .child(source)
+            }))
             .children(model_rows)
             .child(divider())
             .child(section_label(self.tr("settings.execution")))
@@ -780,28 +897,72 @@ fn model_trigger_id(role: Role) -> &'static str {
     }
 }
 
-/// Menu values proposed under "Default model" for one phase.
+/// One selectable row of a phase menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MenuModel {
+    /// Value written into the field (and forwarded to `--model`).
+    value: String,
+    /// Text shown: the model's label when it differs from its id, else the id.
+    label: String,
+}
+
+/// Menu rows proposed under "Default model" for one phase.
 ///
-/// Harness suggestions come first, in the order declared by
-/// [`Harness::model_suggestions`], then the models already typed for the other
-/// phases so they can be reused in one click. Values are trimmed,
-/// deduplicated and never include the edited phase's own text: an empty entry
-/// is the "Default model" item, not a suggestion.
-fn model_menu_values(suggestions: &[&str], current: &[String; 4], index: usize) -> Vec<String> {
+/// The models listed by the harness come first, in its order, then the models
+/// already typed for the other phases so they can be reused in one click.
+/// Values are trimmed and deduplicated, and never include the edited phase's
+/// own text: an empty entry is the "Default model" item, not a suggestion.
+///
+/// Past [`FILTER_THRESHOLD`] models, the text of the edited field narrows the
+/// list (case-insensitive substring of the id or label), unless that text is
+/// itself a listed id (a value already chosen must not hide the alternatives).
+/// At most [`MAX_MENU_MODELS`] harness rows are produced.
+fn model_menu_values(
+    models: &[ModelOption],
+    current: &[String; 4],
+    index: usize,
+) -> Vec<MenuModel> {
+    let query = current[index].trim().to_lowercase();
+    let narrow = models.len() > FILTER_THRESHOLD
+        && !query.is_empty()
+        && !models.iter().any(|model| model.id.to_lowercase() == query);
+
     let mut seen = BTreeSet::new();
     let mut values = Vec::new();
+    for model in models {
+        let id = model.id.trim();
+        if id.is_empty() || values.len() >= MAX_MENU_MODELS {
+            continue;
+        }
+        if narrow
+            && !id.to_lowercase().contains(&query)
+            && !model.label.to_lowercase().contains(&query)
+        {
+            continue;
+        }
+        if seen.insert(id.to_string()) {
+            let label = if model.label.trim().is_empty() || model.label == model.id {
+                id.to_string()
+            } else {
+                model.label.trim().to_string()
+            };
+            values.push(MenuModel {
+                value: id.to_string(),
+                label,
+            });
+        }
+    }
     let other_phases = current
         .iter()
         .enumerate()
         .filter(|(other, _)| *other != index)
-        .map(|(_, value)| value.as_str());
-    for candidate in suggestions.iter().copied().chain(other_phases) {
-        let candidate = candidate.trim();
-        if candidate.is_empty() {
-            continue;
-        }
-        if seen.insert(candidate.to_string()) {
-            values.push(candidate.to_string());
+        .map(|(_, value)| value.trim());
+    for candidate in other_phases {
+        if !candidate.is_empty() && seen.insert(candidate.to_string()) {
+            values.push(MenuModel {
+                value: candidate.to_string(),
+                label: candidate.to_string(),
+            });
         }
     }
     values
@@ -831,7 +992,8 @@ fn set_model_value(
 mod tests {
     // Only the pure helpers: a glob import of the GPUI prelude makes the
     // `#[test]` macro expansion hit the crate recursion limit.
-    use super::{model_menu_values, MODEL_ROLES};
+    use super::{model_menu_values, MenuModel, MODEL_ROLES};
+    use cascade_core::agents::model_catalog::ModelOption;
     use cascade_core::config::{AgentModels, AppPaths, ConfigManager, Harness};
     use cascade_core::models::Role;
 
@@ -839,22 +1001,33 @@ mod tests {
         values.map(str::to_string)
     }
 
+    fn option(id: &str, label: &str) -> ModelOption {
+        ModelOption {
+            id: id.to_string(),
+            label: label.to_string(),
+            description: String::new(),
+        }
+    }
+
+    fn values(rows: &[MenuModel]) -> Vec<&str> {
+        rows.iter().map(|row| row.value.as_str()).collect()
+    }
+
     #[test]
-    fn suggestions_keep_the_harness_order() {
+    fn listed_models_keep_the_harness_order_and_show_their_label() {
         let current = typed(["", "", "", ""]);
-        assert_eq!(
-            model_menu_values(Harness::Claude.model_suggestions(), &current, 0),
-            vec!["opus", "sonnet", "haiku"]
-        );
+        let models = [option("opus", "Opus"), option("sonnet", "sonnet")];
+        let rows = model_menu_values(&models, &current, 0);
+        assert_eq!(values(&rows), ["opus", "sonnet"]);
+        assert_eq!(rows[0].label, "Opus", "label differs from the id");
+        assert_eq!(rows[1].label, "sonnet", "same label: the id");
     }
 
     #[test]
     fn other_phase_models_are_reusable_and_deduplicated() {
         let current = typed(["", "opus", " custom/model ", "opus"]);
-        assert_eq!(
-            model_menu_values(&["opus"], &current, 0),
-            vec!["opus", "custom/model"]
-        );
+        let rows = model_menu_values(&[option("opus", "opus")], &current, 0);
+        assert_eq!(values(&rows), ["opus", "custom/model"]);
     }
 
     #[test]
@@ -862,15 +1035,27 @@ mod tests {
         let current = typed(["mine", "", "", ""]);
         assert!(model_menu_values(&[], &current, 0).is_empty());
         assert_eq!(
-            model_menu_values(&[], &current, 1),
-            vec!["mine"],
+            values(&model_menu_values(&[], &current, 1)),
+            ["mine"],
             "the other phases offer what they already hold"
         );
-        assert_eq!(
-            model_menu_values(&[], &typed(["", "", "", ""]), 2),
-            Vec::<String>::new(),
-            "empty slots add nothing"
-        );
+        assert!(model_menu_values(&[], &typed(["", "", "", ""]), 2).is_empty());
+    }
+
+    #[test]
+    fn a_long_list_is_filtered_by_the_typed_text() {
+        let models: Vec<ModelOption> = (0..30)
+            .map(|n| option(&format!("prov/model-{n}"), &format!("Model {n}")))
+            .chain([option("prov/Sonnet-X", "Sonnet X")])
+            .collect();
+        let rows = model_menu_values(&models, &typed(["SONNET", "", "", ""]), 0);
+        assert_eq!(values(&rows), ["prov/Sonnet-X"], "case-insensitive");
+        // An exact listed id is a chosen value: nothing is hidden.
+        let all = model_menu_values(&models, &typed(["prov/model-3", "", "", ""]), 0);
+        assert_eq!(all.len(), 31);
+        // A short list is never filtered.
+        let short = [option("a/one", "a/one"), option("b/two", "b/two")];
+        assert_eq!(model_menu_values(&short, &typed(["zzz", "", "", ""]), 0).len(), 2);
     }
 
     #[test]
@@ -935,12 +1120,5 @@ mod tests {
         assert_eq!(reloaded.model_for(Role::Implementer), Some("sonnet"));
         assert_eq!(reloaded.model_for(Role::Reviewer), Some("haiku"));
         let _ = std::fs::remove_dir_all(home);
-    }
-
-    #[test]
-    fn auto_and_custom_harnesses_have_no_suggestion() {
-        for harness in [Harness::Auto, Harness::Custom, Harness::Pi] {
-            assert!(harness.model_suggestions().is_empty(), "{harness:?}");
-        }
     }
 }
