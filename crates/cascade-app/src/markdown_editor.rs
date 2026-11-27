@@ -204,6 +204,12 @@ pub struct MarkdownEditor {
     scroll: ScrollHandle,
     /// Buffer of the raw Markdown shown in [`EditorMode::Source`].
     source_state: Entity<TextareaState>,
+    /// Focus target of the editor itself, tracked by its root element.
+    ///
+    /// Leaving a block with Escape hands the focus here rather than letting it
+    /// fall to the window: the keyboard stays inside the editor, and the field
+    /// being dropped never emits a second, stray blur.
+    focus_handle: FocusHandle,
 }
 
 impl MarkdownEditor {
@@ -226,6 +232,7 @@ impl MarkdownEditor {
             baseline: source.to_string(),
             scroll: ScrollHandle::new(),
             source_state,
+            focus_handle: cx.focus_handle(),
         }
     }
 
@@ -346,6 +353,37 @@ impl MarkdownEditor {
         }
         self.open_state(index, window, cx);
         self.active = Some(index);
+        cx.notify();
+        window.refresh();
+    }
+
+    /// Leave the block being edited (Escape): commit it and show it rendered.
+    ///
+    /// Unlike Enter, no block is created. The text is kept as typed, like a
+    /// blur, except for a trailing newline that [`normalize_block_source`]
+    /// drops. The focus goes back to the editor's container before the field is
+    /// dropped, so no stray blur commits a second time.
+    fn exit_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !escape_outcome(self.mode, self.active) {
+            return;
+        }
+        let Some(index) = self.active else {
+            return;
+        };
+        if let Some(state) = self.slots.get(index).and_then(|slot| slot.state.clone()) {
+            let raw = state.read(cx).value().to_string();
+            let trimmed = normalize_block_source(&raw);
+            if trimmed != raw {
+                state.update(cx, |state, cx| state.set_value(trimmed, window, cx));
+            }
+        }
+        self.commit_active(window, cx);
+        window.focus(&self.focus_handle, cx);
+        if let Some(slot) = self.slots.get_mut(index) {
+            slot.state = None;
+            slot._subscription = None;
+        }
+        self.active = None;
         cx.notify();
         window.refresh();
     }
@@ -659,6 +697,7 @@ impl RenderOnce for MarkdownEditorView {
         let state = editor.read(cx);
         div()
             .id("markdown-editor")
+            .track_focus(&state.focus_handle)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -989,6 +1028,30 @@ fn active_block(
         );
     }
 
+    // Escape leaves the block. Key bindings run before key listeners, so the
+    // field's own Escape action (closing a menu, collapsing extra cursors) is
+    // served first; only an Escape it lets through reaches this listener.
+    let escape = editor.clone();
+    let field = div()
+        .w_full()
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            let keystroke = &event.keystroke;
+            if keystroke.key != "escape" || keystroke.modifiers.modified() {
+                return;
+            }
+            let (mode, active) = {
+                let editor = escape.read(cx);
+                (editor.mode, editor.active)
+            };
+            if !escape_outcome(mode, active) {
+                return;
+            }
+            escape.update(cx, |editor, cx| editor.exit_active(window, cx));
+            // Consumed: the drawer and any parent modal never see it.
+            cx.stop_propagation();
+        })
+        .child(field);
+
     let mut card = div()
         .id(ElementId::Name(format!("spec-block-edit-{index}").into()))
         .flex()
@@ -1046,6 +1109,14 @@ fn block_badge(kind: &BlockKind) -> AnyElement {
 // ------------------------------------------------------------------------- //
 // Block text helpers
 // ------------------------------------------------------------------------- //
+
+/// Whether Escape must be consumed to leave the block being edited.
+///
+/// Only the block editor has blocks to leave, and only while one is open: a
+/// second Escape, or any Escape in Preview and Source, keeps its default route.
+fn escape_outcome(mode: EditorMode, active: Option<usize>) -> bool {
+    mode == EditorMode::Wysiwyg && active.is_some()
+}
 
 fn slots_of(document: &Document) -> Vec<BlockSlot> {
     document
@@ -1183,8 +1254,8 @@ mod tests {
     // `use super::*` would pull GPUI's `test` attribute macro into scope and
     // shadow the standard one, so the helpers used here are named explicitly.
     use super::{
-        block_body, caret_after_marker, normalize_block_source, retarget, EditorMode,
-        MarkdownEditor, MarkdownEditorView, Tool,
+        block_body, caret_after_marker, escape_outcome, normalize_block_source, retarget,
+        EditorMode, MarkdownEditor, MarkdownEditorView, Tool,
     };
     use cascade_core::markdown::{BlockKind, Document};
     use gpui_kit::IntoElement;
@@ -1347,5 +1418,16 @@ mod tests {
 
         let paragraph = Document::parse("");
         assert_eq!(caret_after_marker(&paragraph.blocks[0]), None);
+    }
+
+    #[test]
+    fn escape_is_consumed_only_by_an_open_block_in_the_block_editor() {
+        assert!(escape_outcome(EditorMode::Wysiwyg, Some(0)));
+        assert!(escape_outcome(EditorMode::Wysiwyg, Some(3)));
+        assert!(!escape_outcome(EditorMode::Wysiwyg, None));
+        assert!(!escape_outcome(EditorMode::Source, Some(0)));
+        assert!(!escape_outcome(EditorMode::Preview, Some(0)));
+        assert!(!escape_outcome(EditorMode::Source, None));
+        assert!(!escape_outcome(EditorMode::Preview, None));
     }
 }
