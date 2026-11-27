@@ -84,6 +84,16 @@ fn spec_sync_decision(db_spec: &str, loaded: &str, current: &str) -> SpecSync {
     }
 }
 
+/// Context menu opened by a right click on a board card.
+///
+/// Only one exists at a time (`Cascade::card_menu`); it is anchored at the
+/// pointer position, in window coordinates, captured on the mouse down.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CardMenu {
+    pub ticket_id: i64,
+    pub position: Point<Pixels>,
+}
+
 pub struct Cascade {
     pub db: Arc<Database>,
     pub orchestrator: Arc<Orchestrator>,
@@ -109,6 +119,11 @@ pub struct Cascade {
     pub drag_target: Option<Status>,
     /// Ticket being dragged, shown in the drop placeholder.
     pub drag_card: Option<(String, String)>,
+    /// Right-click menu of a card, `None` when closed.
+    pub card_menu: Option<CardMenu>,
+    /// Focused while the card menu is open so that Escape reaches it (key
+    /// events only travel along the focused element's dispatch path).
+    pub card_menu_focus: FocusHandle,
     pub tab: DrawerTab,
     pub logs: Vec<LogEntry>,
     pub log_cursor: i64,
@@ -178,6 +193,8 @@ impl Cascade {
             selected: None,
             drag_target: None,
             drag_card: None,
+            card_menu: None,
+            card_menu_focus: cx.focus_handle(),
             tab: DrawerTab::Spec,
             logs: Vec::new(),
             log_cursor: 0,
@@ -1489,6 +1506,7 @@ impl Render for Cascade {
         let content: AnyElement = self.board(window, cx);
         let agents_panel = self.agents_panel(cx);
         let drawer = self.selected.map(|_| self.drawer(window, cx));
+        let card_menu = self.card_menu_overlay(window, cx);
         let modal = self.modal_layer(window, cx);
         let toast = self.toast_layer();
 
@@ -1516,7 +1534,10 @@ impl Render for Cascade {
                     // modal layer (a child of the root) covers both.
                     .children(agents_panel)
                     .children(drawer),
-            );
+            )
+            // Deferred: painted above the board and the drawer, wherever it
+            // sits in the tree.
+            .children(card_menu);
         if let Some(modal) = modal {
             root = root.child(modal);
         }

@@ -3,6 +3,11 @@
 //! Tickets are only created in the Backlog: the orchestrator files them there,
 //! and a manual ticket always starts there too. Every other column is a
 //! destination, never a creation point.
+//!
+//! A right click on a card opens a context menu (edit, move to a status,
+//! delete). It only routes to the existing mutations — `select`,
+//! `move_ticket`, `open_modal(ConfirmDelete)` — so the guards and logs stay
+//! in one place.
 
 use std::time::Duration;
 
@@ -14,7 +19,7 @@ use cascade_core::i18n::{status_label, t};
 use cascade_core::models::{PrState, Status, Ticket};
 use cascade_core::theme as th;
 
-use crate::app::Cascade;
+use crate::app::{CardMenu, Cascade, Modal};
 use crate::widgets::*;
 
 /// Payload dragged between columns.
@@ -58,6 +63,19 @@ impl Render for DragPreview {
             )
     }
 }
+
+/// Statuses offered by the card menu's "Move to" section, in board order:
+/// every column except the ticket's own and `Running`, which only the
+/// orchestrator may set.
+pub(crate) fn transition_targets(current: Status) -> Vec<Status> {
+    Status::ALL
+        .into_iter()
+        .filter(|status| *status != current && *status != Status::Running)
+        .collect()
+}
+
+/// Reaction of a card menu entry, run after the menu is closed.
+type CardMenuAction = Box<dyn Fn(&mut Cascade, &mut Window, &mut Context<Cascade>)>;
 
 impl Cascade {
     pub fn board(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -574,6 +592,20 @@ impl Cascade {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.select(Some(id), window, cx);
             }))
+            // Click and drag only react to the left button, so a right click
+            // neither selects the card nor starts a drag.
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.card_menu = Some(CardMenu {
+                        ticket_id: id,
+                        position: event.position,
+                    });
+                    this.card_menu_focus.focus(window, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
             .child(head)
             .child(
                 div()
@@ -604,8 +636,193 @@ impl Cascade {
         )
     }
 
+    /// Move and delete are refused while an agent works on the ticket or its
+    /// deletion is already in flight; editing (opening the drawer) never is.
+    pub(crate) fn card_actions_locked(&self, ticket: &Ticket) -> bool {
+        ticket.status == Status::Running
+            || self.flow.active.contains(&ticket.id)
+            || self.deleting_tickets.contains(&ticket.id)
+    }
+
+    pub(crate) fn close_card_menu(&mut self, cx: &mut Context<Self>) {
+        if self.card_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The open card menu, anchored at the pointer and kept inside the
+    /// window. Mounted by the root `render` so it paints above the drawer.
+    pub fn card_menu_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let _ = window;
+        let menu = self.card_menu?;
+        // The ticket vanished (deleted, project switched): drop the menu.
+        let Some(ticket) = self.ticket(menu.ticket_id).cloned() else {
+            self.card_menu = None;
+            return None;
+        };
+        let language = self.language();
+        let id = ticket.id;
+        let locked = self.card_actions_locked(&ticket);
+
+        let mut list = div()
+            .id("card-menu")
+            .track_focus(&self.card_menu_focus)
+            .occlude()
+            .flex()
+            .flex_col()
+            .min_w(px(200.0))
+            .p(px(4.0))
+            .rounded(px(th::RADIUS_MD))
+            .bg(rgb(th::SURFACE))
+            .border_1()
+            .border_color(rgb(th::BORDER))
+            .shadow_lg()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_card_menu(cx)))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_card_menu(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(self.card_menu_item(
+                "card-menu-edit",
+                Some(IconName::PenLine),
+                t(language, "board.menu_edit", &[]),
+                th::TEXT,
+                false,
+                Box::new(move |this, window, cx| this.select(Some(id), window, cx)),
+                cx,
+            ))
+            .child(
+                div()
+                    .px(px(8.0))
+                    .pt(px(6.0))
+                    .pb(px(2.0))
+                    .text_size(px(10.5))
+                    .text_color(rgb(th::FAINT))
+                    .child(t(language, "board.menu_move_to", &[])),
+            );
+        for status in transition_targets(ticket.status) {
+            list = list.child(self.card_menu_item(
+                SharedString::from(format!("card-menu-move-{}", status.as_str())),
+                Some(IconName::ArrowRight),
+                status_label(language, status.as_str()),
+                th::TEXT,
+                locked,
+                Box::new(move |this, _, cx| this.move_ticket(id, status, cx)),
+                cx,
+            ));
+        }
+        list = list
+            .child(div().my(px(4.0)).h(px(1.0)).bg(rgb(th::BORDER)))
+            .child(self.card_menu_item(
+                "card-menu-delete",
+                Some(IconName::Trash),
+                t(language, "board.menu_delete", &[]),
+                th::DANGER_TEXT,
+                locked,
+                Box::new(move |this, _, cx| this.open_modal(Modal::ConfirmDelete(id), cx)),
+                cx,
+            ));
+
+        Some(
+            deferred(
+                anchored()
+                    .position(menu.position)
+                    .snap_to_window_with_margin(px(8.0))
+                    .child(list),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
+    /// One row of the card menu. A disabled row is greyed out and inert;
+    /// an enabled one closes the menu before running `action`.
+    #[allow(clippy::too_many_arguments)]
+    fn card_menu_item(
+        &self,
+        element_id: impl Into<SharedString>,
+        icon: Option<IconName>,
+        label: String,
+        color: u32,
+        disabled: bool,
+        action: CardMenuAction,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let mut row = div()
+            .id(ElementId::Name(element_id.into()))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(8.0))
+            .py(px(5.0))
+            .rounded(px(5.0))
+            .text_size(px(12.5))
+            .text_color(rgb(color))
+            .child(
+                div()
+                    .flex()
+                    .w(px(14.0))
+                    .justify_center()
+                    .children(icon.map(|icon| Icon::new(icon).size(px(13.0)))),
+            )
+            .child(label);
+        if disabled {
+            row = row.opacity(0.4).cursor_not_allowed();
+        } else {
+            row = row
+                .cursor_pointer()
+                .hover(|style| style.bg(rgb(th::SURFACE_2)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.card_menu = None;
+                    action(this, window, cx);
+                    cx.notify();
+                }));
+        }
+        row
+    }
+
     /// Manual tickets always start in the Backlog.
     pub fn open_new_ticket(&mut self, cx: &mut Context<Self>) {
         self.open_modal(crate::app::Modal::NewTicket, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transition_targets;
+    use cascade_core::models::Status;
+
+    #[test]
+    fn transition_targets_skip_current_and_running() {
+        let targets = transition_targets(Status::Backlog);
+        assert!(!targets.contains(&Status::Backlog));
+        assert!(!targets.contains(&Status::Running));
+        assert_eq!(
+            targets,
+            vec![Status::Architecture, Status::Review, Status::Done]
+        );
+    }
+
+    #[test]
+    fn transition_targets_from_done_keep_board_order() {
+        assert_eq!(
+            transition_targets(Status::Done),
+            vec![Status::Backlog, Status::Architecture, Status::Review]
+        );
+    }
+
+    #[test]
+    fn transition_targets_never_offer_running() {
+        for status in Status::ALL {
+            let targets = transition_targets(status);
+            assert!(!targets.contains(&Status::Running));
+            assert!(!targets.contains(&status));
+        }
     }
 }
