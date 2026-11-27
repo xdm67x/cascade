@@ -48,6 +48,8 @@
 "drawer.delete_body": "{code} and its dependencies will be permanently deleted."
 "drawer.delete_title": "Delete the ticket?"
 "drawer.delete_tooltip": "Delete"
+"drawer.delete_failed": "Deletion failed — the ticket was kept"
+"drawer.deleting_tooltip": "Deleting…"
 "drawer.dep_hint": "Validation refuses any dependency cycle."
 "drawer.dependencies": "{count} dependency(ies)"
 "drawer.deps_label": "Dependencies (wait for the end of…)"

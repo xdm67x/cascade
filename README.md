@@ -119,6 +119,16 @@ applies once the block is validated or shown in Preview.
 5. At execution time Cascade creates (or reuses) the **ticket worktree**: branch `cascade/<code>`
    under `~/.cascade/worktrees/<project-key>/<code>/`. A child ticket's branch is created
    **from its parent's branch**, so it inherits work already delivered upstream.
+
+   **Deleting a ticket** removes its worktree (`git worktree remove --force`, then `prune`) on a
+   background thread, so the window never freezes. A ticket **an agent is running cannot be
+   deleted**: the drawer's trash icon is disabled and the core refuses too. If git refuses the
+   removal, the deletion is **refused**, the ticket is kept and selected, and the error stays
+   **visible in the drawer** (Spec tab) until you change selection, besides the toast. The
+   `cascade/<code>` branch is **never deleted**, so committed work stays in the repository.
+   Codes are `PREFIX-N` with `N` strictly increasing **per project**, persisted in the
+   `ticket_sequences` table of `cascade.db`: a deleted `CASC-3` is never issued again, even
+   after every ticket is deleted, and a project recreated with the same key keeps counting.
 6. When the agent finishes, Cascade **commits** the worktree (`{code}: {title}` on
    `cascade/<code>`), pushes it when an `origin` remote exists and opens a **pull request**
    (`gh pr create`; an already-open PR for the branch is reused). Without `gh` or a remote it
@@ -239,13 +249,22 @@ counting where the old one stopped. The allocated number is
 a database written before the table existed is seeded from its own codes, and a hand-imported
 gap is handled. Gaps are allowed (a failed `INSERT` burns its number); reuse never is.
 
-**Deleting a ticket deletes its worktree first.** `delete_ticket` calls
-`worktrees::remove_ticket_worktree` before touching any row, without holding the database
-mutex (a `git worktree remove` must not freeze the poller; the worktree lock serialises it
-against `ensure_worktree`). A git refusal returns `DbError` built from the
-`error.ticket_delete_worktree` catalog entry and leaves the ticket, its dependencies and its
-logs intact, so the UI can show the error and the user can retry. The `cascade/<code>` branch
-always survives, and a ticket without a resolvable project is removed from the database only.
+**Deleting a ticket deletes its worktree first.** `Orchestrator::delete_ticket` is the single
+entry point (the UI calls it from a background task). Under the `active` lock it refuses a
+ticket with a live worker (`TicketDeleteError::Busy`), otherwise it reserves the id in
+`deleting` *before releasing `active`*; `launch` (hence `run_ticket` and the flow loop) checks
+`deleting` while holding `active`, so a worker can never start on a ticket being deleted
+(`run_ticket` answers `flow.ticket_busy`). Lock order is always `active` then `deleting`, and a
+RAII guard releases the reservation on every path. It then calls `Database::delete_ticket`,
+which calls `worktrees::remove_ticket_worktree` before touching any row, without holding the
+database mutex (a `git worktree remove` must not freeze the poller; the worktree lock
+serialises it against `ensure_worktree`) and returns whether a checkout was really removed
+(`TicketDeletion::worktree_removed`, used to pick the toast). A git refusal returns
+`TicketDeleteError::Failed` with a `DbError` built from the `error.ticket_delete_worktree`
+catalog entry and leaves the ticket, its dependencies and its logs intact; the UI keeps the
+ticket selected, shows the message in a toast and in a persistent note of the drawer, and the
+user can retry. The `cascade/<code>` branch always survives, and a ticket without a resolvable
+project is removed from the database only.
 
 **Translations** live in `crates/cascade-core/locales/{en,fr}.yml` (flat `key: text` maps,
 `{placeholders}` allowed). They are parsed once, at first use, from the bytes embedded in the
@@ -269,7 +288,9 @@ Covered: dependency algorithms (cycles, order, waves, ready/blocked sets), SQLit
 multi-project isolation (codes, stats, cross-project dependencies refused, legacy
 `ready`/`spec`/`coder` migration), monotone ticket numbering (deleted codes never reissued,
 seeding from existing codes, per-project independence), ticket deletion (worktree removal,
-branch kept, refused git removal rolled back), project deletion (SQL cascade, active-project repointing,
+branch kept, foreign directory preserved, idempotence, refused git removal rolled back and
+retried after `git worktree unlock`, refusal while an agent is active, reservation against
+`run_ticket`, released on failure, in `tests/tickets.rs` and `orchestrator.rs`), project deletion (SQL cascade, active-project repointing,
 worktree cleanup, flow tracking), per-ticket worktree creation/reuse, translations (catalog
 parity, interpolation, status labels), agent tools sandboxing, the planner (JSON plan parsing,
 forward dependencies refused, dry-run split and dependency links persisted as backlog tickets),

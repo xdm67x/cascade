@@ -2,6 +2,7 @@
 //! loop that keeps the views in sync with the SQLite database and the agent
 //! orchestrator.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use cascade_core::db::{Database, TicketPatch};
 use cascade_core::i18n;
 use cascade_core::i18n::{t, Language};
 use cascade_core::models::{Edge, FlowState, LogEntry, LogLevel, Project, Stats, Status, Ticket};
-use cascade_core::orchestrator::Orchestrator;
+use cascade_core::orchestrator::{Orchestrator, TicketDeleteError};
 use cascade_core::theme as th;
 
 use crate::forms::{NewProjectForm, NewTaskForm, NewTicketForm, SettingsForm};
@@ -135,6 +136,12 @@ pub struct Cascade {
 
     /// Switch state of the "delete project" confirmation modal.
     pub delete_project_worktrees: bool,
+    /// Tickets whose deletion runs on a background thread (`git worktree
+    /// remove` may take seconds).
+    pub deleting_tickets: BTreeSet<i64>,
+    /// Last failed deletion `(ticket id, message)`, shown in the drawer until
+    /// the selection or project changes, or a deletion succeeds.
+    pub delete_error: Option<(i64, String)>,
 }
 
 impl Cascade {
@@ -182,6 +189,8 @@ impl Cascade {
             settings: SettingsForm::new(window, cx),
             settings_loaded: false,
             delete_project_worktrees: false,
+            deleting_tickets: BTreeSet::new(),
+            delete_error: None,
         };
         app.reload();
         app.apply_debug_view();
@@ -362,6 +371,7 @@ impl Cascade {
 
     pub fn select(&mut self, ticket_id: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected = ticket_id;
+        self.delete_error = None;
         self.logs.clear();
         self.log_cursor = 0;
         self.tab = DrawerTab::Spec;
@@ -455,6 +465,7 @@ impl Cascade {
         self.active_project_id = Some(project_id);
         self.selected = None;
         self.drawer_form_ticket = None;
+        self.delete_error = None;
         self.reload();
         cx.notify();
     }
@@ -507,28 +518,73 @@ impl Cascade {
         cx.notify();
     }
 
+    /// Delete a ticket on a worker thread: refused while an agent runs it, and
+    /// the result of the core (worktree removal included) is what the UI shows.
     pub fn delete_ticket(&mut self, ticket_id: i64, cx: &mut Context<Self>) {
         let language = self.language();
-        let code = self
+        if self.flow.active.contains(&ticket_id) {
+            self.toast(
+                t(language, "state.ticket_locked", &[]),
+                ToastKind::Warning,
+                cx,
+            );
+            return;
+        }
+        if !self.deleting_tickets.insert(ticket_id) {
+            return;
+        }
+        let fallback_code = self
             .ticket(ticket_id)
             .map(|ticket| ticket.code.clone())
             .unwrap_or_else(|| t(language, "state.ticket", &[]));
-        // Deletion is fallible: the worktree is removed before any row is
-        // touched, so a git failure leaves the ticket intact and retryable.
-        if let Err(error) = self.db.delete_ticket(ticket_id) {
-            self.toast(error.to_string(), ToastKind::Negative, cx);
-            return;
-        }
-        if self.selected == Some(ticket_id) {
-            self.selected = None;
-            self.drawer_form_ticket = None;
-        }
-        self.reload_board();
-        self.toast(
-            t(language, "state.ticket_deleted", &[("code", &code)]),
-            ToastKind::Info,
-            cx,
-        );
+        let orchestrator = self.orchestrator.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { orchestrator.delete_ticket(ticket_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let language = this.language();
+                this.deleting_tickets.remove(&ticket_id);
+                match result {
+                    Ok(deletion) => {
+                        if this.selected == Some(ticket_id) {
+                            this.selected = None;
+                        }
+                        if this.drawer_form_ticket == Some(ticket_id) {
+                            this.drawer_form_ticket = None;
+                        }
+                        this.delete_error = None;
+                        this.reload_board();
+                        let code = if deletion.code.is_empty() {
+                            fallback_code
+                        } else {
+                            deletion.code
+                        };
+                        let key = if deletion.worktree_removed {
+                            "state.ticket_deleted_worktree"
+                        } else {
+                            "state.ticket_deleted"
+                        };
+                        this.toast(t(language, key, &[("code", &code)]), ToastKind::Info, cx);
+                    }
+                    Err(TicketDeleteError::Busy) => {
+                        this.toast(
+                            t(language, "state.ticket_locked", &[]),
+                            ToastKind::Warning,
+                            cx,
+                        );
+                    }
+                    Err(TicketDeleteError::Failed(message)) => {
+                        this.delete_error = Some((ticket_id, message.clone()));
+                        this.toast(message, ToastKind::Negative, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Open the delete-project confirmation, refusing when agents are busy on
@@ -627,7 +683,16 @@ impl Cascade {
             ..Default::default()
         };
         match self.db.update_ticket(ticket_id, &patch) {
-            Ok(_) => {
+            Ok(None) => {
+                // Deleted since the drawer was opened: nothing was saved.
+                self.toast(
+                    t(language, "flow.ticket_missing", &[]),
+                    ToastKind::Warning,
+                    cx,
+                );
+                false
+            }
+            Ok(Some(_)) => {
                 // The form now mirrors the database: keep the snapshot in step
                 // so the next frames do not flag a spurious refresh.
                 self.drawer_editor

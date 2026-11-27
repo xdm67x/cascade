@@ -879,11 +879,15 @@ impl Database {
     /// `project_id`, or a project already deleted) is removed from the
     /// database only — there is no worktree metadata to reconcile. An unknown
     /// id is a no-op, which keeps repeated deletions harmless.
-    pub fn delete_ticket(&self, ticket_id: i64) -> Result<()> {
+    ///
+    /// Returns `true` when a worktree checkout was actually removed from disk
+    /// (so the UI can say so), `false` when there was none to remove.
+    pub fn delete_ticket(&self, ticket_id: i64) -> Result<bool> {
         let Some(ticket) = self.ticket_row(ticket_id)? else {
-            return Ok(());
+            return Ok(false);
         };
         let language = self.language();
+        let mut worktree_removed = false;
         if let Some(project) = ticket
             .project_id
             .and_then(|id| self.get_project(id).ok().flatten())
@@ -892,7 +896,7 @@ impl Database {
             // take seconds and must never freeze the board poller. The worktree
             // lock taken by `remove_ticket_worktree` serialises it against a
             // concurrent `ensure_worktree` on the same repository.
-            worktrees::remove_ticket_worktree(
+            worktree_removed = worktrees::remove_ticket_worktree(
                 &project,
                 &self.paths,
                 &ticket.code,
@@ -919,7 +923,8 @@ impl Database {
             )?;
             conn.execute("DELETE FROM tickets WHERE id = ?1", params![ticket_id])?;
             Ok(())
-        })
+        })?;
+        Ok(worktree_removed)
     }
 
     // ------------------------------------------------------------------ //
@@ -1816,8 +1821,11 @@ mod tests {
         let ticket = create_backlog(&db, &project, "Never executed");
         assert!(ticket.worktree_path.is_empty());
 
-        db.delete_ticket(ticket.id)
-            .expect("a ticket with no worktree is always deletable");
+        assert!(
+            !db.delete_ticket(ticket.id)
+                .expect("a ticket with no worktree is always deletable"),
+            "no checkout was removed"
+        );
         assert!(db.get_ticket(ticket.id).unwrap().is_none());
         assert!(!db
             .list_tickets(Some(project.id))
@@ -1825,7 +1833,7 @@ mod tests {
             .iter()
             .any(|kept| kept.id == ticket.id));
         // Deleting twice is a no-op, not an error.
-        db.delete_ticket(ticket.id).unwrap();
+        assert!(!db.delete_ticket(ticket.id).unwrap());
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1872,7 +1880,10 @@ mod tests {
         assert!(info.path.join(".git").is_file());
         assert_eq!(worktrees::list_worktrees(&project).len(), 1);
 
-        db.delete_ticket(child.id).unwrap();
+        assert!(
+            db.delete_ticket(child.id).unwrap(),
+            "a real checkout was removed"
+        );
 
         assert!(!info.path.exists(), "the checkout folder is gone");
         assert!(
