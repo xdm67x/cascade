@@ -193,6 +193,37 @@ own model, credentials and tools: Cascade stores no API key.
 
 ---
 
+## Agent status
+
+The **Agents** button of the header (terminal icon, with a badge counting the active runs of the
+flow) opens a 420 px panel on the right edge; its close button or the header button hides it.
+`CASCADE_DEBUG_VIEW=agents cargo run -p cascade-app` starts with the panel open. An open
+ticket drawer is drawn above the panel and the modals above both; a closed panel is absent from
+the element tree, so it never blocks a click.
+
+- **Orchestrator card**: planning in progress, the flow message, the board counters, the
+  done ratio (`done / total`) with a progress bar, and the task list (status, phase, number of
+  changed files, a *blocked* badge while a parent is not `Done`).
+- **Harness rows**: always the four slots Claude Code, Hermes, Pi and OpenCode, in that order.
+  `installed` is `binary_on_path`, `selected` follows the configured harness (`Auto` resolved
+  with the installed probe; a custom command owns no slot) and the number of active runs is shown.
+- **One card per live run**: ticket, phase (`Role::phase_label_key()`), state (`Running`,
+  `Reviewing`, `Finishing`, `Failed`), step counter, elapsed time (`mm:ss`), last message and
+  changed files (the first eight, then « +N more »). Clicking a card opens the ticket drawer.
+  While the process runs, the files come from a `git status` sampled every 400 ms
+  (`HarnessTick`); once the ticket is persisted, from `ticket.changed_files`.
+- **Dry-Run**: there is no process and therefore no `HarnessTick`, so the changed files of a
+  live card stay empty; the persisted `ticket.changed_files` are still filled at the end.
+
+The board is refreshed by the 350 ms poll, but `Orchestrator::agents` queries SQLite and probes
+`PATH`, so it runs on the background executor, only while the panel is open, never two at a
+time, and the result replaces the stored board (and repaints) only when it changed. `render`
+only reads that stored `AgentBoard`: no database, filesystem or git access from the UI thread.
+The formatting (duration, percentage from `done_ratio()`, file list split) lives in pure,
+unit-tested functions of `agents_panel.rs`.
+
+---
+
 ## Architecture
 
 ```text
@@ -211,10 +242,11 @@ crates/cascade-core/            UI-agnostic engine (no GPUI dependency)
     planner.rs                  orchestrator: brief -> dependency-linked tickets (JSON)
     tools.rs                    ticket context + workspace tree for the Dry-Run
   orchestrator.rs               feature planning + thread-based flow: parallelism, live logs,
-                                in-memory agent board
+                                in-memory run tracking (phase, step, changed files)
 crates/cascade-app/             GPUI desktop app
   main.rs                       window + dark theme
   app.rs                        shared state, header, polling, toasts, modals
+  agents_panel.rs               « Agents » panel (orchestrator, harnesses, live runs) + pure formatting
   board.rs                      five columns, cards, drag & drop
   drawer.rs                     ticket & links, live console, result & files (overlay)
   markdown_editor.rs            WYSIWYG spec: Preview / Edit / Markdown modes (blocks)
@@ -301,8 +333,10 @@ self-suggestion), harness command construction (per-phase `--model` propagation 
 quoting) and shell quoting, dry-run agents, the pull request lifecycle (local merge, conflict abort,
 truncated review diff, verdict parsing),
 the in-memory agent board (a running ticket exposed with a growing step counter and its last log,
-project scoping, no ghost card after success or `stop_flow`) and end-to-end dry-run flows
-asserting that tickets reach `Done` in their own worktrees with a reviewed and merged (simulated)
+project scoping, no ghost card after success or `stop_flow`), the live status integration suite
+(`tests/agent_status_flow.rs`: progress visible during a run then cleared, orchestrator counters
+mirroring the board, per-project isolation, harness slots following the config, planning reported), the pure formatting of the agents panel (mm:ss, percentage, file list
+split) and end-to-end dry-run flows asserting that tickets reach `Done` in their own worktrees with a reviewed and merged (simulated)
 PR, plus the paused-review path finished by `merge_ticket_pr`.
 
 The Markdown model is covered by `crates/cascade-core/tests/markdown.rs` (block splitting for

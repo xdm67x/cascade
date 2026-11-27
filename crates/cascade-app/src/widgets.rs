@@ -9,7 +9,8 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::Icon;
 use gpui_kit::*;
 
-use cascade_core::i18n::{status_label, Language};
+use cascade_core::agent_status::AgentState;
+use cascade_core::i18n::{status_label, t, Language};
 use cascade_core::models::{Role, Status};
 use cascade_core::theme as th;
 
@@ -317,4 +318,42 @@ pub fn select_field(id: impl Into<ElementId>, label: &str, value: &str, cx: &App
         .label(value.to_string())
         .dropdown_caret(true)
         .tooltip(label.to_string())
+}
+
+/// Accent colour of an agent state: green while it works, violet while it
+/// reviews, red on failure, grey when it does not run.
+pub fn agent_state_color(state: AgentState) -> u32 {
+    match state {
+        AgentState::Running | AgentState::Finishing => th::SUCCESS,
+        AgentState::Reviewing => th::VIOLET,
+        AgentState::Failed => th::DANGER,
+        AgentState::Idle | AgentState::Waiting => th::FAINT,
+    }
+}
+
+/// Soft badge naming the state of an agent (`agents.state.*`).
+pub fn agent_state_chip(state: AgentState, language: Language) -> Div {
+    let color = agent_state_color(state);
+    chip(
+        t(language, &format!("agents.state.{}", state.as_str()), &[]),
+        color,
+        color,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agent_state_color;
+    use cascade_core::agent_status::AgentState;
+    use cascade_core::theme as th;
+
+    #[test]
+    fn state_colors_follow_the_spec() {
+        assert_eq!(agent_state_color(AgentState::Running), th::SUCCESS);
+        assert_eq!(agent_state_color(AgentState::Finishing), th::SUCCESS);
+        assert_eq!(agent_state_color(AgentState::Reviewing), th::VIOLET);
+        assert_eq!(agent_state_color(AgentState::Failed), th::DANGER);
+        assert_eq!(agent_state_color(AgentState::Idle), th::FAINT);
+        assert_eq!(agent_state_color(AgentState::Waiting), th::FAINT);
+    }
 }
