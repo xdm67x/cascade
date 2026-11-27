@@ -246,6 +246,7 @@ pub fn run_prompt(
 /// is produced on this thread, between two `try_wait` calls: the pipes keep
 /// being drained by their own readers, so a slow observer cannot deadlock the
 /// child on a full pipe buffer.
+#[allow(clippy::too_many_arguments)] // lint de la toolchain 1.100, code antérieur à CASC-22
 pub fn run_prompt_observed(
     config: &AppConfig,
     workspace: &Path,

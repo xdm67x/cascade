@@ -1,5 +1,6 @@
 //! Cascade — local agentic development environment (Rust + GPUI).
 
+mod agents_panel;
 mod app;
 mod board;
 mod drawer;

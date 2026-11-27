@@ -11,6 +11,7 @@ use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
+use cascade_core::agent_status::AgentBoard;
 use cascade_core::config::{AppPaths, ConfigManager};
 use cascade_core::db::{Database, TicketPatch};
 use cascade_core::i18n;
@@ -95,6 +96,11 @@ pub struct Cascade {
     pub stats: Stats,
     pub signature: String,
     pub flow: FlowState,
+    /// Last board computed off the UI thread; `render` only reads this.
+    pub agents: AgentBoard,
+    pub agents_panel_open: bool,
+    /// A background `Orchestrator::agents` query is in flight.
+    agents_pending: bool,
 
     pub selected: Option<i64>,
     /// Column highlighted under the pointer during a drag.
@@ -157,6 +163,9 @@ impl Cascade {
             stats: Stats::default(),
             signature: String::new(),
             flow: FlowState::default(),
+            agents: AgentBoard::default(),
+            agents_panel_open: false,
+            agents_pending: false,
             selected: None,
             drag_target: None,
             drag_card: None,
@@ -183,12 +192,13 @@ impl Cascade {
         };
         app.reload();
         app.apply_debug_view();
+        app.refresh_agents(cx);
         app.start_polling(cx);
         app
     }
 
     /// Open a modal or the drawer without clicking around:
-    /// `CASCADE_DEBUG_VIEW=drawer`, `console`, `result`, `new-task`,
+    /// `CASCADE_DEBUG_VIEW=drawer`, `console`, `result`, `agents`, `new-task`,
     /// `new-ticket`, `new-project`, `settings`. Used for design review and
     /// screenshot harnesses.
     fn apply_debug_view(&mut self) {
@@ -206,6 +216,7 @@ impl Cascade {
                 self.selected = first;
                 self.tab = DrawerTab::Result;
             }
+            "agents" => self.agents_panel_open = true,
             "new-task" => self.modal = Some(Modal::NewTask),
             "new-ticket" => self.modal = Some(Modal::NewTicket),
             "new-project" => self.modal = Some(Modal::NewProject),
@@ -308,7 +319,40 @@ impl Cascade {
             self.flow = flow;
             cx.notify();
         }
+        self.refresh_agents(cx);
         self.poll_logs(cx);
+    }
+
+    /// Recompute the agents board on a worker thread: `Orchestrator::agents`
+    /// queries SQLite and probes `PATH`, so it never runs on the UI thread.
+    /// Does nothing while the panel is closed or a query is already in flight.
+    pub fn refresh_agents(&mut self, cx: &mut Context<Self>) {
+        if !self.agents_panel_open || self.agents_pending {
+            return;
+        }
+        self.agents_pending = true;
+        let orchestrator = self.orchestrator.clone();
+        let project_id = self.active_project_id;
+        cx.spawn(async move |this, cx| {
+            let board = cx
+                .background_executor()
+                .spawn(async move { orchestrator.agents(project_id) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.agents_pending = false;
+                if this.active_project_id == project_id && board != this.agents {
+                    this.agents = board;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn toggle_agents_panel(&mut self, cx: &mut Context<Self>) {
+        self.agents_panel_open = !self.agents_panel_open;
+        self.refresh_agents(cx);
+        cx.notify();
     }
 
     fn poll_logs(&mut self, cx: &mut Context<Self>) {
@@ -1001,6 +1045,7 @@ impl Cascade {
             .child(div().flex_1())
             .child(pill)
             .child(run_button)
+            .child(self.agents_button(cx))
             .child(
                 icon_button("settings", IconName::Settings, th::MUTED, cx).on_click(cx.listener(
                     |this, _, window, cx| {
@@ -1019,6 +1064,40 @@ impl Cascade {
                     this.open_modal(Modal::NewTask, cx);
                 })),
             )
+    }
+
+    /// Header toggle of the agents panel, with a badge counting the active
+    /// runs (from the polled `flow`, not from the agents board).
+    fn agents_button(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.flow.active.len();
+        let color = if self.agents_panel_open {
+            th::ACCENT_SOFT
+        } else {
+            th::MUTED
+        };
+        let mut wrapper = div().relative().child(
+            icon_button("agents-panel", IconName::Terminal, color, cx)
+                .tooltip(self.tr("agents.open_tooltip"))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_agents_panel(cx))),
+        );
+        if count > 0 {
+            wrapper = wrapper.child(
+                div()
+                    .absolute()
+                    .top(px(-2.0))
+                    .right(px(-2.0))
+                    .min_w(px(15.0))
+                    .h(px(15.0))
+                    .px(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(rgb(th::ACCENT))
+                    .child(strong(count.to_string(), 9.5, 0xFFFFFF)),
+            );
+        }
+        wrapper
     }
 
     // ------------------------------------------------------------------ //
@@ -1332,6 +1411,7 @@ impl Render for Cascade {
         }
         let header = self.header(window, cx);
         let content: AnyElement = self.board(window, cx);
+        let agents_panel = self.agents_panel(cx);
         let drawer = self.selected.map(|_| self.drawer(window, cx));
         let modal = self.modal_layer(window, cx);
         let toast = self.toast_layer();
@@ -1356,6 +1436,9 @@ impl Render for Cascade {
                     .min_w(px(0.0))
                     .overflow_hidden()
                     .child(content)
+                    // Panel before drawer: an open drawer covers it, and the
+                    // modal layer (a child of the root) covers both.
+                    .children(agents_panel)
                     .children(drawer),
             );
         if let Some(modal) = modal {
