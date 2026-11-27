@@ -20,6 +20,7 @@ use cascade_core::orchestrator::Orchestrator;
 use cascade_core::theme as th;
 
 use crate::forms::{NewProjectForm, NewTaskForm, NewTicketForm, SettingsForm};
+use crate::markdown_editor::MarkdownEditor;
 use crate::widgets::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,9 +116,10 @@ pub struct Cascade {
 
     pub drawer_title: Entity<InputState>,
     pub drawer_intent: Entity<TextareaState>,
-    pub drawer_spec: Entity<TextareaState>,
+    /// Tampon WYSIWYG de la spécification (Markdown brut en base).
+    pub drawer_editor: Entity<MarkdownEditor>,
     pub drawer_form_ticket: Option<i64>,
-    /// Instantané de la dernière valeur poussée dans `drawer_spec`
+    /// Instantané de la dernière valeur poussée dans `drawer_editor`
     /// (base de comparaison pour détecter « la base a changé » vs
     /// « l'utilisateur a édité »).
     drawer_loaded_spec: String,
@@ -170,7 +172,7 @@ impl Cascade {
             toast_serial: 0,
             drawer_title: cx.new(|cx| InputState::new(window, cx)),
             drawer_intent: cx.new(|cx| TextareaState::new(window, cx)),
-            drawer_spec: cx.new(|cx| TextareaState::new(window, cx)),
+            drawer_editor: cx.new(|cx| MarkdownEditor::new("", window, cx)),
             drawer_form_ticket: None,
             drawer_loaded_spec: String::new(),
             spec_refresh_pending: false,
@@ -388,29 +390,36 @@ impl Cascade {
                 .update(cx, |state, cx| state.set_value(title, window, cx));
             self.drawer_intent
                 .update(cx, |state, cx| state.set_value(intent, window, cx));
-            self.drawer_spec
-                .update(cx, |state, cx| state.set_value(spec, window, cx));
+            self.push_spec_to_editor(&spec, window, cx);
             self.drawer_loaded_spec = ticket.spec;
             self.spec_refresh_pending = false;
         } else {
             // Same ticket: the agent (or any external write) may have stored a
             // new spec since the last frame.
-            self.sync_drawer_spec(&ticket, window, cx);
+            self.sync_spec_editor(&ticket, window, cx);
         }
     }
 
-    /// Refresh the spec textarea when the database holds a newer spec. Called
+    /// Replace the editor content with `spec` and take it as the saved
+    /// baseline (`set_source` alone leaves `is_dirty()` comparing to the old one).
+    fn push_spec_to_editor(&mut self, spec: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawer_editor.update(cx, |editor, cx| {
+            editor.set_source(spec, window, cx);
+            editor.mark_saved(spec, cx);
+        });
+    }
+
+    /// Refresh the spec editor when the database holds a newer spec. Called
     /// from the render path: it needs `&mut Window` for `set_value`, and the
     /// frame was already scheduled by the poller, so no extra `cx.notify()`.
-    fn sync_drawer_spec(&mut self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) {
-        let current = self.drawer_spec.read(cx).value().to_string();
+    fn sync_spec_editor(&mut self, ticket: &Ticket, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.drawer_editor.read(cx).source(cx);
         match spec_sync_decision(&ticket.spec, &self.drawer_loaded_spec, &current) {
             SpecSync::InSync => {
                 self.spec_refresh_pending = false;
             }
             SpecSync::Adopt(spec) => {
-                self.drawer_spec
-                    .update(cx, |state, cx| state.set_value(spec.clone(), window, cx));
+                self.push_spec_to_editor(&spec, window, cx);
                 self.drawer_loaded_spec = spec;
                 self.spec_refresh_pending = false;
             }
@@ -434,8 +443,7 @@ impl Cascade {
             .update(cx, |state, cx| state.set_value(title, window, cx));
         self.drawer_intent
             .update(cx, |state, cx| state.set_value(intent, window, cx));
-        self.drawer_spec
-            .update(cx, |state, cx| state.set_value(spec, window, cx));
+        self.push_spec_to_editor(&spec, window, cx);
         self.drawer_loaded_spec = ticket.spec;
         self.spec_refresh_pending = false;
         let message = t(self.language(), "drawer.form_reloaded", &[]);
@@ -611,7 +619,7 @@ impl Cascade {
             );
             return false;
         }
-        let spec = self.drawer_spec.read(cx).value().to_string();
+        let spec = self.drawer_editor.read(cx).source(cx);
         let patch = TicketPatch {
             title: Some(title),
             intent: Some(self.drawer_intent.read(cx).value().to_string()),
@@ -622,6 +630,8 @@ impl Cascade {
             Ok(_) => {
                 // The form now mirrors the database: keep the snapshot in step
                 // so the next frames do not flag a spurious refresh.
+                self.drawer_editor
+                    .update(cx, |editor, cx| editor.mark_saved(&spec, cx));
                 self.drawer_loaded_spec = spec;
                 self.spec_refresh_pending = false;
                 self.reload_board();
@@ -644,7 +654,7 @@ impl Cascade {
         let Some(ticket_id) = self.selected else {
             return;
         };
-        let spec = self.drawer_spec.read(cx).value().to_string();
+        let spec = self.drawer_editor.read(cx).source(cx);
         if spec.trim().is_empty() {
             self.toast(
                 t(language, "drawer.spec_required", &[]),

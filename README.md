@@ -88,6 +88,25 @@ automatically) and four linked tickets are created so you can try the flow immed
    **links the dependencies** between them (design → implementation → tests, etc.).
    In Dry-Run the decomposition is deterministic (three linked tickets) so the product works
    offline; with a harness the plan is a strict JSON contract parsed and validated.
+**Editing the specification.** The **Spec & links** tab of a ticket edits the spec with the
+`MarkdownEditor` component, in three modes (FR: Aperçu / Édition / Markdown):
+
+- **Edit** (default) renders each block as Markdown; clicking a block opens it as an input
+  field. **Enter** validates the block and creates a new one (**Shift+Enter** inserts a line
+  break), and the trash button removes a block.
+- **Preview** is read-only with the full rendering (clickable links, tables, code blocks).
+- **Markdown** shows the raw source in a plain text area.
+
+The toolbar applies bold / italic / code / link to the selection, and heading / list / quote /
+code block to the active block. **Save** writes exactly what the editor holds, including a block
+still being edited. If the agent stores a new spec while the buffer is untouched, it replaces the
+content silently; if the buffer has local edits, they are kept and a banner offers **Reload**.
+
+The spec is still Markdown stored as is in `cascade.db` (`tickets.spec`): prompts and harnesses
+are unchanged and an existing database opens without migration. Known limit: inside the block
+being edited, the Markdown markers stay visible (GPUI exposes no rich-text input); the rendering
+applies once the block is validated or shown in Preview.
+
 3. **▶ Run flow** — the engine promotes the unblocked backlog tickets to **Architecture**,
    starts in parallel the `Architecture` tickets whose parents are all `Done`, re-evaluates the
    graph after each completion, and injects into children the summary and changed files of
@@ -169,6 +188,7 @@ own model, credentials and tools: Cascade stores no API key.
 ```text
 crates/cascade-core/            UI-agnostic engine (no GPUI dependency)
   models.rs                     Status/Role/Project/Ticket/LogEntry/Stats
+  markdown.rs                   Markdown block model, exact parsing and rewriting (no dependency)
   db.rs                         rusqlite, schema + migrations, seed
   dag.rs                        cycle detection, topological order, ready/blocked sets, waves
   worktrees.rs                  git worktree lifecycle (one checkout per ticket)
@@ -187,6 +207,7 @@ crates/cascade-app/             GPUI desktop app
   app.rs                        shared state, header, polling, toasts, modals
   board.rs                      five columns, cards, drag & drop
   drawer.rs                     ticket & links, live console, result & files (overlay)
+  markdown_editor.rs            WYSIWYG spec: Preview / Edit / Markdown modes (blocks)
   forms.rs                      new task / new ticket / new project / settings
                                 (harness, editable per-phase model comboboxes, policy)
   widgets.rs                    design system (tokens, chips, buttons, fields)
@@ -262,6 +283,12 @@ the in-memory agent board (a running ticket exposed with a growing step counter 
 project scoping, no ghost card after success or `stop_flow`) and end-to-end dry-run flows
 asserting that tickets reach `Done` in their own worktrees with a reviewed and merged (simulated)
 PR, plus the paused-review path finished by `merge_ticket_pr`.
+
+The Markdown model is covered by `crates/cascade-core/tests/markdown.rs` (block splitting for
+headings, lists, quotes, code and paragraphs, byte offsets, byte-for-byte round trip, block
+insertion/removal and `toggle_inline`) and `tests/spec_storage.rs` (a spec that is not edited
+comes back byte for byte, CRLF and trailing blank lines included, even after a block is
+activated and validated unchanged).
 
 ---
 

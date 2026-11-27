@@ -11,6 +11,7 @@ use cascade_core::models::{LogLevel, PrState, ReviewVerdict, Status, Ticket};
 use cascade_core::theme as th;
 
 use crate::app::{Cascade, DrawerTab};
+use crate::markdown_editor::markdown_editor;
 use crate::widgets::*;
 
 fn fmt_date(value: Option<chrono::DateTime<chrono::Utc>>) -> String {
@@ -370,7 +371,7 @@ impl Cascade {
 
         let title_input = self.drawer_title.clone();
         let intent_input = self.drawer_intent.clone();
-        let spec_input = self.drawer_spec.clone();
+        let editor = self.drawer_editor.clone();
 
         let mut panel = div()
             .flex()
@@ -384,11 +385,7 @@ impl Cascade {
             .child(section_label(self.tr("drawer.intent")))
             .child(Textarea::new(&intent_input).h(px(64.0)))
             .child(section_label(self.tr("drawer.spec")))
-            .child(
-                div()
-                    .h(px(300.0))
-                    .child(Textarea::new(&spec_input).h_full()),
-            );
+            .child(div().h(px(380.0)).child(markdown_editor(&editor, language)));
 
         if let Some(note) = spec_refresh_note {
             panel = panel.child(note);
